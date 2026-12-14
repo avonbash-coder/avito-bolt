@@ -87,6 +87,17 @@ function tabView(id: string): () => JSX.Element {
   }
 }
 
+function Logo({ className = "w-9 h-9" }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 512 512" className={className} aria-hidden="true">
+      <circle cx="180" cy="185" r="92" fill="#04E061" />
+      <circle cx="342" cy="172" r="68" fill="#FF4053" />
+      <circle cx="172" cy="342" r="72" fill="#965EEB" />
+      <circle cx="338" cy="336" r="102" fill="#00AAFF" />
+    </svg>
+  );
+}
+
 function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: (id: string) => void }) {
   const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
   const [loading, setLoading] = useState(false);
@@ -123,7 +134,10 @@ function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: 
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-semibold text-white">Стерлитамак</h1>
+        <div className="flex items-center gap-3">
+          <Logo className="w-9 h-9" />
+          <h1 className="text-2xl font-semibold text-white">Стерлитамак</h1>
+        </div>
         <div className="relative">
           <Bell className="w-6 h-6 text-white" />
           {unread > 0 && <span className="absolute -top-1 -right-1 bg-[#FF3B30] text-white text-[10px] w-4 h-4 rounded-full flex items-center justify-center">{unread}</span>}

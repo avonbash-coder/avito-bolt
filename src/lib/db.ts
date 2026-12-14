@@ -18,3 +18,22 @@ export type ReturnRow = { id: string; order_ref: string; buyer_name: string; rea
 export type ReviewRow = { id: string; buyer_name: string; order_ref: string; review_text: string; status: "draft" | "sent"; created_at: string };
 export type WaitlistRow = { id: string; name: string; contact: string; product_id: string | null; desired: string; note: string; status: "waiting" | "notified" | "done"; created_at: string };
 export type StockMovement = { id: string; product_id: string | null; variant_name: string; qty: number; type: "arrival" | "audit"; diff: number; created_at: string };
+
+// ИИ-ключи (таблица ai_keys, до 10 записей). api_key с сервера НЕ приходит
+// никогда — вместо него маска «••••1234» в поле key_mask. Чтение/запись только
+// через Edge-функцию ai-keys-api (service_role): у таблицы RLS без политик.
+export type AiKeyStatus = "ok" | "error" | "rate_limit" | "no_balance";
+export type AiKeyRecord = {
+  id: string;
+  title: string;
+  provider: string;
+  base_url: string;
+  model: string;
+  is_active: boolean;
+  priority: number;
+  last_status: AiKeyStatus | null;
+  last_error: string | null;
+  last_checked_at: string | null;
+  created_at: string;
+  key_mask: string;
+};

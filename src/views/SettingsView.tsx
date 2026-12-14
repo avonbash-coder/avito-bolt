@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { Bot, CheckCircle2, KeyRound, Loader2, Save, ShieldCheck, Store } from "lucide-react";
-import { getSettings, saveSettings, avitoApi, runAiTool, ApiError } from "@/lib/api";
-import type { Settings } from "@/lib/db";
+import { Activity, Bot, CheckCircle2, KeyRound, Loader2, Pencil, Plus, Save, ShieldCheck, Star, Store, Trash2 } from "lucide-react";
+import { aiKeysActivate, aiKeysCheck, aiKeysCreate, aiKeysDelete, aiKeysList, aiKeysUpdate, getSettings, saveSettings, avitoApi, runAiTool, ApiError } from "@/lib/api";
+import type { AiKeyRecord, AiKeyStatus, Settings } from "@/lib/db";
 import { Button } from "@/components/ui";
 
 // Модель хранится в базе ЧИСТЫМ кодом (например "glm-4.7-flash") — именно его
@@ -31,6 +31,23 @@ function cleanModel(name: string): string {
   return (i > 0 ? name.slice(0, i) : name).trim();
 }
 
+// Пресеты провайдеров для формы «ИИ-ключи»: label → Base URL по умолчанию.
+const KEY_PROVIDER_PRESETS: { label: string; baseUrl: string; model: string }[] = [
+  { label: "Z.ai (GLM)", baseUrl: "https://api.z.ai/api/paas/v4", model: "glm-4.7-flash" },
+  { label: "Z.ai Coding Plan", baseUrl: "https://api.z.ai/api/coding/paas/v4", model: "glm-4.6" },
+  { label: "DeepSeek", baseUrl: "https://api.deepseek.com", model: "deepseek-chat" },
+  { label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-chat" },
+  { label: "OpenAI-совместимый", baseUrl: "", model: "" },
+];
+
+// Как выглядит статус ключа в списке (без раскрытия самого ключа).
+const KEY_STATUS_META: Record<AiKeyStatus, { text: string; className: string }> = {
+  ok: { text: "Работает", className: "bg-[#0F2B1D] text-[#00D26A]" },
+  rate_limit: { text: "Лимит 429", className: "bg-[#3A2E10] text-[#FFCC00]" },
+  no_balance: { text: "Нет баланса", className: "bg-[#3A1C1C] text-[#FF6B5E]" },
+  error: { text: "Ошибка", className: "bg-[#3A1C1C] text-[#FF6B5E]" },
+};
+
 // Секреты, которые должны быть заданы в Supabase (Edge Functions → Secrets).
 // Их значения в браузере не показываются и не редактируются.
 const REQUIRED_SECRETS = [
@@ -53,6 +70,239 @@ type AiCheckDetails = {
   endpoint?: string;
   retried?: boolean;
 };
+
+// Результат проверки одного ключа из «ИИ-ключей» (код ошибки провайдера — да, сам ключ — нет).
+type KeyCheckInfo = { keyId: string; ok: boolean; text: string; className: string };
+
+/**
+ * Блок «ИИ-ключи (до 10)»: безопасное хранение вариантов ключей/провайдеров.
+ * Ключ хранится только на сервере (таблица ai_keys, RLS закрыт, доступ у
+ * Edge-функций); во фронтенд возвращается только маска ••••1234.
+ */
+function AiKeysSection() {
+  const [keys, setKeys] = useState<AiKeyRecord[]>([]);
+  const [limit, setLimit] = useState(10);
+  const [loading, setLoading] = useState(true);
+  const [listError, setListError] = useState("");
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [title, setTitle] = useState("");
+  const [provider, setProvider] = useState(KEY_PROVIDER_PRESETS[0].label);
+  const [baseUrl, setBaseUrl] = useState(KEY_PROVIDER_PRESETS[0].baseUrl);
+  const [model, setModel] = useState(KEY_PROVIDER_PRESETS[0].model);
+  const [apiKey, setApiKey] = useState("");
+  const [makeActive, setMakeActive] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState("");
+  const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [checkInfo, setCheckInfo] = useState<KeyCheckInfo | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  async function load() {
+    setLoading(true);
+    setListError("");
+    try {
+      const res = await aiKeysList();
+      setKeys(res.keys ?? []);
+      setLimit(res.limit ?? 10);
+    } catch (e) {
+      setListError(e instanceof Error ? e.message : "Не удалось загрузить список ключей");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { load(); }, []);
+
+  function openAddForm() {
+    const preset = KEY_PROVIDER_PRESETS[0];
+    setEditingId(null); setTitle(""); setProvider(preset.label); setBaseUrl(preset.baseUrl); setModel(preset.model);
+    setApiKey(""); setMakeActive(keys.length === 0); setFormError(""); setFormOpen(true);
+  }
+
+  function openEditForm(key: AiKeyRecord) {
+    const known = KEY_PROVIDER_PRESETS.find((p) => p.baseUrl === key.base_url);
+    setEditingId(key.id); setTitle(key.title); setProvider(known?.label ?? key.provider);
+    setBaseUrl(key.base_url); setModel(key.model); setApiKey(""); setMakeActive(false); setFormError(""); setFormOpen(true);
+  }
+
+  function closeForm() { setFormOpen(false); setEditingId(null); setApiKey(""); setFormError(""); }
+
+  function applyProviderPreset(label: string) {
+    const preset = KEY_PROVIDER_PRESETS.find((p) => p.label === label);
+    setProvider(label);
+    if (preset) { setBaseUrl(preset.baseUrl); if (preset.model) setModel(preset.model); }
+  }
+
+  async function saveKey() {
+    if (saving) return;
+    setSaving(true); setFormError("");
+    try {
+      if (editingId) {
+        // Ключ передаём только если поле заполнено — иначе оставляем старый.
+        await aiKeysUpdate(editingId, {
+          title, provider, base_url: baseUrl, model,
+          ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+        });
+      } else {
+        await aiKeysCreate({ title, provider, base_url: baseUrl, model, api_key: apiKey.trim(), is_active: makeActive });
+      }
+      setApiKey(""); setFormOpen(false); setEditingId(null);
+      await load();
+    } catch (e) {
+      setFormError(e instanceof Error ? e.message : "Не удалось сохранить ключ");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function activateKey(id: string) {
+    setBusyId(id); setListError("");
+    try { await aiKeysActivate(id); await load(); }
+    catch (e) { setListError(e instanceof Error ? e.message : "Не удалось сделать ключ активным"); }
+    finally { setBusyId(null); }
+  }
+
+  async function deleteKey(key: AiKeyRecord) {
+    if (!window.confirm(`Удалить ключ «${key.title}»? Действие необратимо.`)) return;
+    setBusyId(key.id); setListError("");
+    try { await aiKeysDelete(key.id); await load(); }
+    catch (e) { setListError(e instanceof Error ? e.message : "Не удалось удалить ключ"); }
+    finally { setBusyId(null); }
+  }
+
+  async function checkKey(id: string) {
+    setCheckingId(id); setCheckInfo(null);
+    try {
+      const res = await aiKeysCheck(id);
+      setCheckInfo(res.ok
+        ? { keyId: id, ok: true, text: `Проверка прошла: модель ${res.model ?? "—"} отвечает.`, className: "text-[#00D26A]" }
+        : {
+            keyId: id, ok: false,
+            text: `${res.hint || res.error || "Проверка не прошла"}${res.providerCode ? ` [код ${res.providerCode}${res.httpStatus ? `, HTTP ${res.httpStatus}` : ""}]` : ""}`,
+            className: "text-[#FF6B5E]",
+          });
+      // last_status обновился на сервере — тихо перезагружаем список статусов.
+      load();
+    } catch (e) {
+      setCheckInfo({ keyId: id, ok: false, text: e instanceof Error ? e.message : "Ошибка проверки", className: "text-[#FF6B5E]" });
+    } finally {
+      setCheckingId(null);
+    }
+  }
+
+  return (
+    <div className="bg-[#1C1C1E] rounded-2xl p-6 space-y-4">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2 text-[#A855F7]">
+          <KeyRound className="w-5 h-5" />
+          <h3 className="font-medium text-white">ИИ-ключи (до {limit})</h3>
+        </div>
+        <span className="text-xs text-[#8E8E93]">{keys.length}/{limit}</span>
+      </div>
+      <p className="text-xs text-[#8E8E93]">
+        Запасные варианты ключей и провайдеров. Активный ключ обслуживает все ИИ-задачи; если у него
+        кончился баланс/пакет (1113), сработал лимит (1302/1305) или провайдер вернул 5xx — приложение
+        автоматически пробует следующий по приоритету, а последним — резерв AI_API_KEY из Secrets.
+        Ключи лежат только на сервере: здесь видна маска вида {keys[0]?.key_mask ?? "••••1234"} и статус, сам ключ не показывается.
+      </p>
+
+      {loading ? (
+        <div className="flex justify-center py-4 text-[#8E8E93]"><Loader2 className="w-5 h-5 animate-spin" /></div>
+      ) : listError ? (
+        <p className="text-sm text-[#FF6B5E] bg-[#3A1C1C] rounded-lg p-3">{listError}</p>
+      ) : keys.length === 0 ? (
+        <p className="text-sm text-[#8E8E93] bg-[#0F0F10] border border-[#2C2C2E] rounded-lg p-3">
+          Ключей пока нет — все ИИ-задачи работают через резерв AI_API_KEY из Supabase Secrets.
+          Добавьте первый ключ: он станет активным автоматически.
+        </p>
+      ) : (
+        <div className="space-y-3">
+          {keys.map((key) => {
+            const statusMeta = key.last_status ? KEY_STATUS_META[key.last_status] : null;
+            return (
+              <div key={key.id} className={`rounded-xl border p-4 space-y-2 ${key.is_active ? "border-[#A855F7]" : "border-[#2C2C2E]"} bg-[#0F0F10]`}>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-medium text-white">{key.title}</span>
+                  {key.is_active
+                    ? <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#A855F7] text-white">Активный</span>
+                    : <Button variant="light" onClick={() => activateKey(key.id)} disabled={busyId === key.id}><Star className="w-3.5 h-3.5 inline mr-1" />Сделать активным</Button>}
+                  {statusMeta && <span className={`text-[10px] px-2 py-0.5 rounded-full ${statusMeta.className}`}>{statusMeta.text}</span>}
+                  <span className="text-[10px] text-[#8E8E93] ml-auto">приоритет {key.priority}</span>
+                </div>
+                <p className="text-xs text-[#8E8E93] break-all">
+                  {key.provider} · {key.model} · {key.base_url} · ключ {key.key_mask}
+                </p>
+                {key.last_error && <p className="text-xs text-[#FF6B5E]">{key.last_error}</p>}
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <Button variant="secondary" onClick={() => checkKey(key.id)} disabled={checkingId === key.id}>
+                    {checkingId === key.id ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <Activity className="w-4 h-4 inline mr-2" />}
+                    {checkingId === key.id ? "Проверка…" : "Проверить"}
+                  </Button>
+                  <Button variant="secondary" onClick={() => openEditForm(key)}><Pencil className="w-4 h-4 inline mr-2" />Редактировать</Button>
+                  <Button variant="danger" onClick={() => deleteKey(key)} disabled={busyId === key.id}><Trash2 className="w-4 h-4 inline mr-2" />Удалить</Button>
+                </div>
+                {checkInfo?.keyId === key.id && (
+                  <p className={`text-xs ${checkInfo.className}`}>{checkInfo.text}{checkInfo.ok ? "" : " — сам ключ здесь не показывается."}</p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {!formOpen && (
+        <Button variant="primary" onClick={openAddForm} disabled={keys.length >= limit}>
+          <Plus className="w-4 h-4 inline mr-2" />Добавить ключ/провайдера
+        </Button>
+      )}
+
+      {formOpen && (
+        <div className="space-y-3 rounded-xl border border-[#2C2C2E] bg-[#0F0F10] p-4">
+          <h4 className="text-sm font-medium text-white">{editingId ? "Редактирование ключа" : "Новый ключ/провайдер"}</h4>
+          <label className="block">
+            <span className="label">Название</span>
+            <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Z.ai Free 1, DeepSeek основной…" className="field mt-1" />
+          </label>
+          <label className="block">
+            <span className="label">Провайдер</span>
+            <select value={provider} onChange={(e) => applyProviderPreset(e.target.value)} className="field mt-1">
+              {KEY_PROVIDER_PRESETS.map((p) => <option key={p.label} value={p.label}>{p.label}</option>)}
+              {!KEY_PROVIDER_PRESETS.some((p) => p.label === provider) && <option value={provider}>{provider}</option>}
+            </select>
+          </label>
+          <label className="block">
+            <span className="label">Base URL</span>
+            <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://api.z.ai/api/paas/v4" className="field mt-1" />
+          </label>
+          <label className="block">
+            <span className="label">Модель</span>
+            <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="glm-4.7-flash" className="field mt-1" />
+          </label>
+          <label className="block">
+            <span className="label">API-ключ {editingId && "(оставьте пустым, чтобы не менять)"}</span>
+            <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} autoComplete="new-password" placeholder={editingId ? "••••••••" : "Вставьте ключ провайдера"} className="field mt-1" />
+            <span className="block text-[11px] text-[#8E8E93] mt-1">После сохранения ключ больше не показывается — только маска вида ••••1234.</span>
+          </label>
+          {!editingId && (
+            <label className="flex items-center gap-2 text-sm text-white">
+              <input type="checkbox" checked={makeActive} onChange={(e) => setMakeActive(e.target.checked)} className="accent-[#A855F7]" />
+              Сделать активным сразу
+            </label>
+          )}
+          {formError && <p className="text-xs text-[#FF6B5E] bg-[#3A1C1C] rounded-lg p-2">{formError}</p>}
+          <div className="flex gap-2">
+            <Button variant="primary" onClick={saveKey} disabled={saving}>
+              {saving ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <CheckCircle2 className="w-4 h-4 inline mr-2" />}
+              {saving ? "Сохранение…" : "Сохранить"}
+            </Button>
+            <Button variant="secondary" onClick={closeForm}>Отмена</Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function SettingsView() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -105,9 +355,10 @@ function SettingsView() {
   async function checkAi() {
     setChecking("ai"); setAiLog([]); setAiDetails(null); setShowAiDetails(false);
     try {
-      const res = await runAiTool("ping", {});
+      const res = await runAiTool("ping", {}) as { result: string; model?: string; endpoint?: string; keyTitle?: string; keySource?: "db" | "env" };
       const usedModel = res.model || cleanModel(s.ai_model);
-      setAiLog([`✅ Связь с ИИ есть (${s.ai_provider}, модель ${usedModel}). Ключ берётся из Supabase Secrets.`]);
+      const keyLine = res.keyTitle ? ` Использован вариант: «${res.keyTitle}»${res.keySource === "env" ? " (резерв из Secrets)" : ""}.` : "";
+      setAiLog([`✅ Связь с ИИ есть (${s.ai_provider}, модель ${usedModel}).${keyLine}`]);
     } catch (e) {
       const err = e instanceof ApiError ? e : new ApiError(e instanceof Error ? e.message : "Ошибка проверки");
       const lines: string[] = [`❌ ${err.hint || err.message || "Ошибка проверки"}`];
@@ -189,6 +440,8 @@ function SettingsView() {
         <p className="text-xs text-[#8E8E93]">
           Секреты больше не хранятся в базе и не вводятся на этой странице — их нельзя украсть из браузера.
           Управлять ими можно только в Supabase: <b>Edge Functions → Secrets</b>.
+          Дополнительно можно хранить до 10 вариантов ключей в блоке «ИИ-ключи» ниже — там тоже
+          видна только маска, а сам ключ лежит на сервере (таблица ai_keys, RLS закрыт).
         </p>
         <div className="flex flex-wrap gap-1.5 pt-1">
           {REQUIRED_SECRETS.map((name) => (
@@ -244,12 +497,14 @@ function SettingsView() {
                 <p>Модель: {aiDetails.model ?? "—"}</p>
                 <p className="break-all">Эндпоинт: {aiDetails.endpoint ?? "—"}</p>
                 {aiDetails.retried && <p>Автоповтор через 2 секунды был выполнен — результат тот же.</p>}
-                <p className="pt-1">Сам ключ здесь не показывается: он хранится только в Supabase Secrets и не покидает сервер.</p>
+                <p className="pt-1">Сам ключ здесь не показывается: он хранится только на сервере (Supabase Secrets или «ИИ-ключи») и не покидает его.</p>
               </div>
             )}
           </div>
         )}
       </div>
+
+      <AiKeysSection />
 
       <div className="bg-[#1C1C1E] rounded-2xl p-6 space-y-4">
         <div className="flex items-center gap-2 text-[#A855F7]">

@@ -1,4 +1,4 @@
-import type { Chat, Message, Settings } from "./db";
+import type { AiKeyRecord, AiKeyStatus, Chat, Message, Settings } from "./db";
 import { supabase } from "./db";
 
 const FN_BASE = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1`;
@@ -65,6 +65,46 @@ export async function getSettings(): Promise<Settings | null> {
 
 export async function saveSettings(patch: Partial<Settings>): Promise<void> {
   await callFn<{ settings: Settings }>("settings-api", { action: "update", patch });
+}
+
+// ============ ИИ-ключи (таблица ai_keys, до 10 записей) ============
+// Всё идёт через Edge-функцию ai-keys-api: у таблицы RLS без политик,
+// поэтому браузер не может обращаться к ней напрямую. api_key с сервера
+// не возвращается никогда — только маска ••••1234 (поле key_mask).
+
+export function aiKeysList() {
+  return callFn<{ keys: AiKeyRecord[]; count: number; limit: number }>("ai-keys-api", { action: "list" });
+}
+
+export function aiKeysCreate(input: { title: string; provider: string; base_url: string; model: string; api_key: string; priority?: number; is_active?: boolean }) {
+  return callFn<{ key: AiKeyRecord }>("ai-keys-api", { action: "create", ...input });
+}
+
+export function aiKeysUpdate(id: string, patch: { title?: string; provider?: string; base_url?: string; model?: string; priority?: number; api_key?: string }) {
+  return callFn<{ key: AiKeyRecord }>("ai-keys-api", { action: "update", id, patch });
+}
+
+export function aiKeysActivate(id: string) {
+  return callFn<{ key: AiKeyRecord }>("ai-keys-api", { action: "activate", id });
+}
+
+export function aiKeysDelete(id: string) {
+  return callFn<{ ok: boolean }>("ai-keys-api", { action: "delete", id });
+}
+
+/** Проверочный ping конкретного ключа. Возвращает статус и код ошибки провайдера (без ключа). */
+export function aiKeysCheck(id: string) {
+  return callFn<{
+    ok: boolean;
+    status: AiKeyStatus;
+    error?: string;
+    httpStatus?: number;
+    providerCode?: string;
+    providerMessage?: string;
+    hint?: string;
+    model?: string;
+    endpoint?: string;
+  }>("ai-keys-api", { action: "check", id });
 }
 
 export async function loadMessages(chatId: string): Promise<Message[]> { const { data, error } = await supabase.from("messages").select("*").eq("chat_id", chatId).order("created_at", { ascending: true }).limit(200); if (error) throw error; return data ?? []; }

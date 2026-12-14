@@ -1,7 +1,7 @@
 import { useState } from "react";
 import {
   BarChart3, Bell, ClipboardList, Eye, FileText, Heart, Home, Image, LayoutDashboard,
-  MessageCircle, MessageSquareText, PackageOpen, Plus, PlusSquare, RotateCcw, Search, Settings,
+  MessageCircle, MessageSquareText, Package, PackageOpen, Plus, PlusSquare, RotateCcw, Search, Settings,
   ShoppingBag, Sparkles, Type, User, Users2, WalletCards,
 } from "lucide-react";
 import ChatView from "@/views/ChatView";
@@ -45,6 +45,7 @@ const menuGroups: { title: string; items: MenuItem[] }[] = [
     items: [
       { id: "income", label: "Доход", icon: WalletCards },
       { id: "stock", label: "Склад", icon: PackageOpen },
+      { id: "products", label: "Товары и варианты", icon: Package },
       { id: "returns", label: "Возвраты на склад", icon: RotateCcw },
     ],
   },
@@ -68,7 +69,8 @@ const menuGroups: { title: string; items: MenuItem[] }[] = [
 function tabView(id: string): () => JSX.Element {
   switch (id) {
     case "listings": return ListingsView;
-    case "manage": return ProductsView;
+    case "manage": return ListingsView;
+    case "products": return ProductsView;
     case "chat": return ChatView;
     case "orders": return OrdersView;
     case "waitlist": return WaitlistView;
@@ -110,7 +112,7 @@ function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: 
     try {
       const { supabase } = await import("@/lib/db");
       const { avitoApi } = await import("@/lib/api");
-      const result = await avitoApi<Record<string, unknown>[]>("items");
+      const result = await avitoApi<Record<string, unknown>[] >("items");
       const data = Array.isArray(result.data) ? result.data : [];
       setItems(data);
       setUpdatedAt(new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }));

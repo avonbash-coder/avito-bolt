@@ -1,4 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { callLlm, llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
 
 /*
  * ai-chat — приём сообщений покупателя, ответ ИИ, лиды и эскалации.
@@ -10,6 +11,9 @@ import { createClient } from "npm:@supabase/supabase-js@2";
  *
  * Несекретные настройки (base_url, модель, системный промпт) читаются из
  * таблицы settings через service_role. Ключи нигде не логируются.
+ *
+ * Ошибки провайдера возвращаются структурированно:
+ *   { error, httpStatus, providerCode, providerMessage, model, endpoint, hint, retried }
  */
 
 const corsHeaders = {
@@ -34,32 +38,6 @@ function accessError(req: Request): string | null {
 }
 
 type Msg = { role: "system" | "user" | "assistant"; content: string };
-
-async function callLLM(
-  baseUrl: string,
-  apiKey: string,
-  model: string,
-  messages: Msg[],
-): Promise<string> {
-  const res = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({ model, messages, max_tokens: 1024, temperature: 0.5 }),
-  });
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`LLM error ${res.status}: ${body.slice(0, 300)}`);
-  }
-  const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content;
-  if (typeof content !== "string" || !content.trim()) {
-    throw new Error("LLM вернул пустой ответ");
-  }
-  return content.trim();
-}
 
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
@@ -106,7 +84,7 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: "AI_API_KEY не задан в Supabase Secrets (Edge Functions → Secrets)." }, 400);
     }
     const baseUrl = settings?.ai_base_url?.trim() || "https://api.z.ai/api/paas/v4";
-    const model = settings?.ai_model?.trim() || "glm-4.6";
+    const model = sanitizeModel(settings?.ai_model?.trim() || "") || "glm-4.7-flash";
 
     let productBlock = "";
     if (chat.product_id) {
@@ -155,7 +133,13 @@ Deno.serve(async (req: Request) => {
       })),
     ];
 
-    const reply = await callLLM(baseUrl, apiKey, model, llmMessages);
+    const llm = await callLlm({
+      baseUrl,
+      apiKey,
+      model,
+      payload: { messages: llmMessages, max_tokens: 1024, temperature: 0.5 },
+    });
+    const reply = llm.content;
 
     const { data: saved, error: saveErr } = await supabase
       .from("messages").insert({ chat_id: chatId, role: "assistant", text: reply }).select().maybeSingle();
@@ -196,6 +180,7 @@ Deno.serve(async (req: Request) => {
 
     return jsonResponse({ reply, messageId: saved?.id, leadCreated, confidence });
   } catch (err) {
-    return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+    const { status, body: payload } = llmErrorPayload(err);
+    return jsonResponse(payload, status);
   }
 });

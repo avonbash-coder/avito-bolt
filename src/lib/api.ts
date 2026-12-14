@@ -7,6 +7,31 @@ const FN_BASE = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1`;
 // APP_SHARED_SECRET). Он проверяется каждой Edge-функцией.
 const APP_SECRET: string = import.meta.env.VITE_APP_SHARED_SECRET ?? "";
 
+/** Ошибка с деталями от провайдера ИИ (HTTP-статус, код Z.ai и т.д.). Ключ не передаётся. */
+export class ApiError extends Error {
+  httpStatus?: number;      // HTTP-статус ответа провайдера (например 429)
+  providerCode?: string;    // внутренний код Z.ai (например "1302")
+  providerMessage?: string; // исходное сообщение Z.ai
+  hint?: string;            // человеческая подсказка, что делать
+  model?: string;           // модель, к которой был запрос
+  endpoint?: string;        // URL запроса (без ключа)
+  retried?: boolean;        // был ли автоповтор на сервере
+
+  constructor(message: string, data?: Record<string, unknown> | null) {
+    super(message);
+    this.name = "ApiError";
+    if (data && typeof data === "object") {
+      if (typeof data.httpStatus === "number") this.httpStatus = data.httpStatus;
+      if (typeof data.providerCode === "string") this.providerCode = data.providerCode;
+      if (typeof data.providerMessage === "string") this.providerMessage = data.providerMessage;
+      if (typeof data.hint === "string") this.hint = data.hint;
+      if (typeof data.model === "string") this.model = data.model;
+      if (typeof data.endpoint === "string") this.endpoint = data.endpoint;
+      if (typeof data.retried === "boolean") this.retried = data.retried;
+    }
+  }
+}
+
 async function callFn<T>(name: string, body: unknown): Promise<T> {
   const response = await fetch(`${FN_BASE}/${name}`, {
     method: "POST",
@@ -18,7 +43,7 @@ async function callFn<T>(name: string, body: unknown): Promise<T> {
     body: JSON.stringify(body),
   });
   const data = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(data?.error || `Ошибка запроса (${response.status})`);
+  if (!response.ok) throw new ApiError(data?.error || `Ошибка запроса (${response.status})`, data);
   return data as T;
 }
 
@@ -26,7 +51,7 @@ export function sendChatMessage(chatId: string, message: string) { return callFn
 export function askAnalytics(question: string) { return callFn<{ answer: string }>("ai-analytics", { question, mode: "analytics" }); }
 export function generateListing(productId: string, variantIds?: string[]) { return callFn<{ title: string; body: string }>("generate-listing", { productId, variantIds }); }
 export function syncAvito(chatId?: string) { return callFn<{ importedChats: number; importedMessages: number }>("avito-sync", { chatId }); }
-export function runAiTool(task: string, params: Record<string, unknown>) { return callFn<{ result: string }>("ai-tools", { task, params }); }
+export function runAiTool(task: string, params: Record<string, unknown>) { return callFn<{ result: string; model?: string; endpoint?: string }>("ai-tools", { task, params }); }
 export function avitoApi<T = unknown>(action: string, payload: Record<string, unknown> = {}) { return callFn<{ data?: T; orders?: T }>("avito-api", { action, ...payload }); }
 
 // Настройки теперь читаются и сохраняются ТОЛЬКО через защищённую

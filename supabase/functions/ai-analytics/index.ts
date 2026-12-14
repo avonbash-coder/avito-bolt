@@ -1,10 +1,14 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { callLlm, llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
 
 /*
  * ai-analytics — ответы ИИ на вопросы по аналитике/продажам.
  * СЕКРЕТЫ: APP_SHARED_SECRET, AI_API_KEY, SITE_ORIGIN (необязательно).
  * Несекретные настройки ИИ (base_url, модель) читаются из settings через
  * service_role. Ключ нигде не логируется и не возвращается клиенту.
+ *
+ * Ошибки провайдера возвращаются структурированно:
+ *   { error, httpStatus, providerCode, providerMessage, model, endpoint, hint, retried }
  */
 
 const corsHeaders = {
@@ -25,19 +29,6 @@ function accessError(req: Request): string | null {
   const provided = req.headers.get("x-app-secret");
   if (provided !== expected) return "Доступ запрещён: неверный X-App-Secret.";
   return null;
-}
-
-async function callLLM(baseUrl: string, apiKey: string, model: string, messages: { role: string; content: string }[]): Promise<string> {
-  const res = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-    body: JSON.stringify({ model, messages, max_tokens: 1500, temperature: 0.7 }),
-  });
-  if (!res.ok) throw new Error(`LLM error ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content;
-  if (typeof content !== "string" || !content.trim()) throw new Error("LLM вернул пустой ответ");
-  return content.trim();
 }
 
 Deno.serve(async (req: Request) => {
@@ -65,23 +56,30 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: "AI_API_KEY не задан в Supabase Secrets (Edge Functions → Secrets)." }, 400);
     }
     const baseUrl = settings?.ai_base_url?.trim() || "https://api.z.ai/api/paas/v4";
-    const model = settings?.ai_model?.trim() || "glm-4.6";
+    const model = sanitizeModel(settings?.ai_model?.trim() || "") || "glm-4.7-flash";
 
     const isAnalytics = mode === "analytics";
     const system = isAnalytics
       ? `Ты — аналитик маркетплейса Авито. Отвечай на русском языке. Ты помогаешь продавцу решить, какие товары сейчас актуально продавать. Отвечай структурированно: короткий вывод, потом список категорий/товаров с оценкой спроса (высокий/средний/низкий) и кратким объяснением, потом практические советы. Если данных Авито в реальном времени у тебя нет, опирайся на общие сезонные закономерности и честно скажи, что это оценка.`
       : `Ты — помощник продавца на Авито. Отвечай на русском языке, кратко и по делу.`;
 
-    const answer = await callLLM(
-      baseUrl, apiKey, model,
-      [
-        { role: "system", content: system },
-        { role: "user", content: question },
-      ],
-    );
+    const llm = await callLlm({
+      baseUrl,
+      apiKey,
+      model,
+      payload: {
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: question },
+        ],
+        max_tokens: 1500,
+        temperature: 0.7,
+      },
+    });
 
-    return jsonResponse({ answer });
+    return jsonResponse({ answer: llm.content });
   } catch (err) {
-    return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+    const { status, body: payload } = llmErrorPayload(err);
+    return jsonResponse(payload, status);
   }
 });

@@ -1,9 +1,13 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { callLlm, llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
 
 /*
  * generate-listing — составление продающего объявления по данным товара.
  * СЕКРЕТЫ: APP_SHARED_SECRET, AI_API_KEY, SITE_ORIGIN (необязательно).
  * Несекретные настройки ИИ (base_url, модель) — из таблицы settings.
+ *
+ * Ошибки провайдера возвращаются структурированно:
+ *   { error, httpStatus, providerCode, providerMessage, model, endpoint, hint, retried }
  */
 
 const corsHeaders = {
@@ -52,7 +56,7 @@ Deno.serve(async (req: Request) => {
     const { data: settings } = await supabase
       .from("settings").select("ai_base_url, ai_model").eq("id", 1).maybeSingle();
     const baseUrl = settings?.ai_base_url?.trim() || "https://api.z.ai/api/paas/v4";
-    const model = settings?.ai_model?.trim() || "glm-4.6";
+    const model = sanitizeModel(settings?.ai_model?.trim() || "") || "glm-4.7-flash";
 
     const { data: product } = await supabase
       .from("products").select("name, description, base_price").eq("id", productId).maybeSingle();
@@ -71,11 +75,11 @@ Deno.serve(async (req: Request) => {
       variantText += `- размер ${v.size || "—"}, цвет ${v.color || "—"}, в наличии ${v.quantity} шт, цена ${v.price ?? product.base_price} руб\n`;
     }
 
-    const res = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model,
+    const llm = await callLlm({
+      baseUrl,
+      apiKey,
+      model,
+      payload: {
         max_tokens: 1200,
         temperature: 0.8,
         messages: [
@@ -88,23 +92,21 @@ Deno.serve(async (req: Request) => {
             content: `Товар: ${product.name}\nБазовая цена: ${product.base_price} руб\nОписание: ${product.description || "нет"}\nДоступные варианты:\n${variantText || "нет данных"}`,
           },
         ],
-      }),
+      },
     });
-    if (!res.ok) throw new Error(`LLM error ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    const data = await res.json();
-    const content = data?.choices?.[0]?.message?.content;
-    if (typeof content !== "string" || !content.trim()) throw new Error("LLM вернул пустой ответ");
+    const content = llm.content;
 
     let title = product.name;
-    let body = content.trim();
+    let listingBody = content;
     const m = content.match(/Заголовок:\s*(.+)/i);
     if (m) {
       title = m[1].trim();
-      body = content.slice(content.indexOf(m[0]) + m[0].length).trim();
+      listingBody = content.slice(content.indexOf(m[0]) + m[0].length).trim();
     }
 
-    return jsonResponse({ title, body });
+    return jsonResponse({ title, body: listingBody });
   } catch (err) {
-    return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+    const { status, body: payload } = llmErrorPayload(err);
+    return jsonResponse(payload, status);
   }
 });

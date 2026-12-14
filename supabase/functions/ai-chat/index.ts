@@ -1,10 +1,37 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 
+/*
+ * ai-chat — приём сообщений покупателя, ответ ИИ, лиды и эскалации.
+ *
+ * СЕКРЕТЫ (задаются в Supabase Dashboard → Edge Functions → Secrets):
+ *   APP_SHARED_SECRET — общий секрет приложения (проверяется заголовок X-App-Secret)
+ *   AI_API_KEY        — ключ нейросети (Z.ai / другой провайдер)
+ *   SITE_ORIGIN       — (необязательно) адрес сайта для строгого CORS
+ *
+ * Несекретные настройки (base_url, модель, системный промпт) читаются из
+ * таблицы settings через service_role. Ключи нигде не логируются.
+ */
+
 const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Origin": Deno.env.get("SITE_ORIGIN") ?? "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey, X-App-Secret",
 };
+
+function jsonResponse(payload: unknown, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status, headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+/** Проверка общего секрета приложения. Возвращает текст ошибки или null. */
+function accessError(req: Request): string | null {
+  const expected = Deno.env.get("APP_SHARED_SECRET");
+  if (!expected) return "APP_SHARED_SECRET не задан в Supabase Secrets. Добавьте его: Edge Functions → Secrets.";
+  const provided = req.headers.get("x-app-secret");
+  if (provided !== expected) return "Доступ запрещён: неверный X-App-Secret.";
+  return null;
+}
 
 type Msg = { role: "system" | "user" | "assistant"; content: string };
 
@@ -38,12 +65,14 @@ Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
+
+  const denied = accessError(req);
+  if (denied) return jsonResponse({ error: denied }, 401);
+
   try {
     const { chatId, message } = await req.json();
     if (!chatId || typeof message !== "string" || !message.trim()) {
-      return new Response(JSON.stringify({ error: "Нужны chatId и message" }), {
-        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return jsonResponse({ error: "Нужны chatId и message" }, 400);
     }
 
     const supabase = createClient(
@@ -57,20 +86,25 @@ Deno.serve(async (req: Request) => {
     });
     if (msgErr) throw new Error(msgErr.message);
 
-    // Load chat, product context, knowledge, settings
+    // Load chat
     const { data: chat, error: chatErr } = await supabase
       .from("chats").select("id, product_id, buyer_name, status").eq("id", chatId).maybeSingle();
     if (chatErr) throw new Error(chatErr.message);
-    if (!chat) return new Response(JSON.stringify({ error: "Чат не найден" }), {
-      status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    if (!chat) return jsonResponse({ error: "Чат не найден" }, 404);
 
-    const { data: settings } = await supabase.from("settings").select("*").eq("id", 1).maybeSingle();
-    if (!settings?.ai_api_key) {
-      return new Response(JSON.stringify({
-        error: "AI ключ не настроен. Добавьте API-ключ в разделе Настройки.",
-      }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    // Несекретные настройки ИИ из таблицы settings
+    const { data: settings } = await supabase
+      .from("settings")
+      .select("ai_base_url, ai_model, system_prompt")
+      .eq("id", 1).maybeSingle();
+
+    // Секретный ключ — только из Secrets, никогда из базы
+    const apiKey = Deno.env.get("AI_API_KEY") ?? "";
+    if (!apiKey) {
+      return jsonResponse({ error: "AI_API_KEY не задан в Supabase Secrets (Edge Functions → Secrets)." }, 400);
     }
+    const baseUrl = settings?.ai_base_url?.trim() || "https://api.z.ai/api/paas/v4";
+    const model = settings?.ai_model?.trim() || "glm-4.6";
 
     let productBlock = "";
     if (chat.product_id) {
@@ -104,7 +138,7 @@ Deno.serve(async (req: Request) => {
       .order("created_at", { ascending: true }).limit(50);
 
     const system = [
-      settings.system_prompt,
+      settings?.system_prompt || undefined,
       productBlock && `Данные о товаре:\n${productBlock}`,
       knowledgeBlock && `База знаний:\n${knowledgeBlock}`,
       `Покупатель: ${chat.buyer_name}.`,
@@ -119,9 +153,7 @@ Deno.serve(async (req: Request) => {
       })),
     ];
 
-    const reply = await callLLM(
-      settings.ai_base_url, settings.ai_api_key, settings.ai_model, llmMessages,
-    );
+    const reply = await callLLM(baseUrl, apiKey, model, llmMessages);
 
     const { data: saved, error: saveErr } = await supabase
       .from("messages").insert({ chat_id: chatId, role: "assistant", text: reply }).select().maybeSingle();
@@ -160,12 +192,8 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    return new Response(JSON.stringify({ reply, messageId: saved?.id, leadCreated, confidence }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return jsonResponse({ reply, messageId: saved?.id, leadCreated, confidence });
   } catch (err) {
-    return new Response(JSON.stringify({ error: err.message || String(err) }), {
-      status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
   }
 });

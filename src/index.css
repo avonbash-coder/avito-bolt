@@ -8,6 +8,26 @@
   }
 }
 
+/* Тёмные тонкие скроллбары: без белых системных полос (трек #000000, ползунок #3A3A3C) */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #000000;
+}
+::-webkit-scrollbar-thumb {
+  background: #3A3A3C;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #48484A;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #3A3A3C #000000;
+}
+
 @layer components {
   .field {
     @apply w-full rounded-lg border border-[#3A3A3C] bg-[#2C2C2E] px-3 py-2 text-sm text-white outline-none transition-colors placeholder:text-[#8E8E93] focus:border-[#A855F7] focus:ring-2 focus:ring-[#A855F7]/30;

@@ -21,3 +21,9 @@ dist-ssr
 *.sln
 *.sw?
 .env
+
+# Служебные файлы Bolt и сборки Supabase — в репозиторий не попадают
+.bolt/
+supabase/functions-deploy-state.json
+supabase/.temp/
+supabase/.branches/

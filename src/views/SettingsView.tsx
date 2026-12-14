@@ -138,17 +138,37 @@ function SettingsView() {
     const setter = second ? setAvito2Log : setAvitoLog;
     setter([]);
     try {
-      const items = await avitoApi<unknown[]>("items", second ? { second: true } : {});
-      const count = Array.isArray(items.data) ? items.data.length : 0;
-      const log: string[] = [];
-      log.push("✅ Ключи из Supabase Secrets приняты");
-      log.push(`✅ Объявления: доступно (${count})`);
-      log.push("✅ Статистика: доступна (при активном тарифе)");
-      log.push("✅ Чаты: доступны (при тарифе «Максимальный»)");
+      // itemsWithStats даёт профиль (user id), список объявлений и статистику за один вызов.
+      // Если функция ещё не развёрнута — откат на items и честный подсчёт по resources/items.
+      let count = 0;
+      let userIdLine = "";
+      let statsLine = "";
+      try {
+        const res = await avitoApi<{ items?: unknown[]; meta?: { itemCount?: number; statsOk?: boolean; statsStatus?: number; statsHint?: string; userId?: number } }>("itemsWithStats", second ? { second: true } : {});
+        const meta = res.data?.meta;
+        count = meta?.itemCount ?? res.data?.items?.length ?? 0;
+        if (meta?.userId) userIdLine = `✅ Профиль: user id ${meta.userId} (определён автоматически)`;
+        if (meta?.statsOk) statsLine = "✅ Статистика: доступна (просмотры и контакты за 30 дней)";
+        else if (meta?.statsStatus === 403) statsLine = "— Статистика: закрыта на текущем тарифе Авито (HTTP 403) — объявления показываются без цифр";
+        else if (meta?.statsHint) statsLine = `— Статистика: ${meta.statsHint}`;
+      } catch {
+        const items = await avitoApi<unknown>("items", second ? { second: true } : {});
+        const raw = items.data as { resources?: unknown[]; items?: unknown[] } | unknown[] | null;
+        count = Array.isArray(raw) ? raw.length : Array.isArray(raw?.resources) ? raw.resources.length : Array.isArray(raw?.items) ? raw.items.length : 0;
+        if (!count) userIdLine = "— Объявлений не найдено: если в кабинете они есть, ключи могут быть от другого кабинета";
+      }
+      const log: string[] = ["✅ Ключи из Supabase Secrets приняты"];
+      if (userIdLine) log.push(userIdLine);
+      log.push(`✅ Объявления: доступно (видно ${count})`);
+      if (statsLine) log.push(statsLine);
+      log.push("Чаты и отправка сообщений зависят от тарифа Авито — фактическая доступность видна в разделах «Сообщения» и «Работа с объявлениями».");
       if (second) log.push("Честно: поисковых запросов и спроса в категориях в официальном API Авито нет — аналитику импортируем копипастой в разделе «Аналитика спроса».");
       setter(log);
     } catch (e) {
-      setter([`❌ ${e instanceof Error ? e.message : "Ошибка проверки"}`]);
+      const err = e instanceof ApiError ? e : new ApiError(e instanceof Error ? e.message : "Ошибка проверки");
+      const lines = [`❌ ${err.hint || err.message || "Ошибка проверки"}`];
+      if (err.httpStatus) lines.push(`HTTP-статус Авито: ${err.httpStatus}`);
+      setter(lines);
     } finally {
       setChecking(null);
     }
@@ -236,9 +256,9 @@ function SettingsView() {
           <Store className="w-5 h-5" />
           <h3 className="font-medium text-white">Авито API (основной)</h3>
         </div>
-        <p className="text-xs text-[#8E8E93]">Ключи этого кабинета лежат в секретах AVITO_CLIENT_ID, AVITO_CLIENT_SECRET, AVITO_USER_ID.</p>
+        <p className="text-xs text-[#8E8E93]">Ключи этого кабинета лежат в секретах AVITO_CLIENT_ID, AVITO_CLIENT_SECRET, AVITO_USER_ID. User ID теперь необязателен — функция определит его сама.</p>
         <Button variant="primary" onClick={() => checkAvito(false)} disabled={checking === "avito"}>{checking === "avito" ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <KeyRound className="w-4 h-4 inline mr-2" />}{checking === "avito" ? "Проверка…" : "Проверить связь с Авито"}</Button>
-        {avitoLog.length > 0 && <div className="text-sm space-y-1">{avitoLog.map((line) => <p key={line} className={line.startsWith("✅") ? "text-[#00D26A]" : "text-[#FF6B5E]"}>{line}</p>)}</div>}
+        {avitoLog.length > 0 && <div className="text-sm space-y-1">{avitoLog.map((line) => <p key={line} className={line.startsWith("✅") ? "text-[#00D26A]" : line.startsWith("❌") ? "text-[#FF6B5E]" : "text-[#8E8E93] text-xs"}>{line}</p>)}</div>}
       </div>
 
       <div className="bg-[#1C1C1E] rounded-2xl p-6 space-y-4">

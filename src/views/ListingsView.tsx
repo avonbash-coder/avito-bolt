@@ -6,6 +6,20 @@ import { Button, Card, EmptyState, Loading, PageHeader, StatTile } from "@/compo
 
 type Listing = { id?: string | number; title?: string; name?: string; price?: number; status?: string; views?: number; contacts?: number; favorites?: number; url?: string };
 
+/** Метаданные загрузки от avito-api (itemsWithStats) — без секретов. */
+type LoadMeta = {
+  itemCount?: number;
+  source?: string;           // из какого поля ответа Авито собрали список: resources / items / array / empty
+  statsOk?: boolean;
+  statsStatus?: number;
+  statsHint?: string;
+  userId?: number;           // user id кабинета, определённый через /core/v1/accounts/self
+  cabinet?: "main" | "second";
+};
+
+type Cabinet = "main" | "second";
+const CABINET_LABELS: Record<Cabinet, string> = { main: "Основной кабинет", second: "Второй кабинет" };
+
 const STATUS_LABELS: Record<string, string> = { active: "Активно", paused: "Приостановлено", blocked: "Заблокировано", archived: "В архиве", incomplete: "Не заполнено" };
 
 function ListingsView() {
@@ -28,20 +42,52 @@ function ListingsView() {
   const [vasInfo, setVasInfo] = useState<string>("");
   const [copied, setCopied] = useState("");
   const [error, setError] = useState("");
+  const [meta, setMeta] = useState<LoadMeta | null>(null);
+  const [cabinet, setCabinet] = useState<Cabinet>("main");
+  const [showDetails, setShowDetails] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoading(true); setMessage(""); setError(""); setSelected(null); setVasInfo(""); setPriceResult("");
+  const load = useCallback(async (cab: Cabinet = cabinet) => {
+    setLoading(true); setMessage(""); setError(""); setSelected(null); setVasInfo(""); setPriceResult(""); setMeta(null);
+    const payload = cab === "second" ? { second: true } : {};
     try {
-      const result = await avitoApi<Listing[]>("items");
-      const raw = result.data;
-      const list = Array.isArray(raw) ? raw : ((raw as { items?: Listing[] } | undefined)?.items ?? []);
+      // itemsWithStats: объявления + просмотры/контакты за 30 дней одним вызовом.
+      // Если функция ещё не развёрнута (старая версия на сервере) — откатываемся на items.
+      let result: { data?: unknown };
+      try {
+        result = await avitoApi<unknown>("itemsWithStats", payload);
+      } catch (first) {
+        if (first instanceof ApiError && /Неизвестное действие/i.test(first.message)) {
+          result = await avitoApi<unknown>("items", payload);
+        } else throw first;
+      }
+      const raw = result.data as
+        | { items?: Listing[]; meta?: LoadMeta; resources?: Listing[] }
+        | Listing[]
+        | null;
+      const list: Listing[] = Array.isArray(raw)
+        ? raw
+        : Array.isArray(raw?.items)
+          ? raw.items
+          : Array.isArray(raw?.resources)
+            ? raw.resources
+            : [];
       setItems(list);
-      if (!list.length) setMessage("Авито не вернуло объявления. Проверьте доступ к API и тариф аккаунта.");
-    } catch (e) { setError(e instanceof Error ? e.message : "Не удалось получить объявления"); }
+      setMeta(Array.isArray(raw) ? null : (raw?.meta ?? null));
+      if (!list.length) {
+        setMessage(`Авито вернуло ответ без объявлений (кабинет: ${CABINET_LABELS[cab]}). Чаще всего ключи выпущены на другой кабинет или в нём сейчас нет объявлений. Попробуйте другой кабинет и загляните в «Подробности».`);
+        setShowDetails(true);
+      }
+    } catch (e) {
+      const msg = e instanceof ApiError
+        ? `${e.message}${e.hint ? `. ${e.hint}` : ""}`
+        : "Не удалось получить объявления";
+      setError(msg);
+      setShowDetails(e instanceof ApiError);
+    }
     finally { setLoading(false); }
-  }, []);
+  }, [cabinet]);
 
-  useEffect(() => { load(); supabase.from("products").select("*").order("name").then(({ data }) => setProducts(data ?? [])); }, [load]);
+  useEffect(() => { load(cabinet); supabase.from("products").select("*").order("name").then(({ data }) => setProducts(data ?? [])); }, [load, cabinet]);
 
   function pick(item: Listing) {
     setSelected(item);
@@ -118,8 +164,18 @@ function ListingsView() {
       <PageHeader
         title="Работа с объявлениями"
         subtitle="Выберите объявление из Авито: смените цену по официальному API, сгенерируйте заголовки и описание с ИИ, посмотрите цены услуг продвижения."
-        actions={<Button variant="secondary" onClick={load} disabled={loading}><RefreshCw className="w-4 h-4 inline mr-2" />Обновить</Button>}
+        actions={<Button variant="secondary" onClick={() => load(cabinet)} disabled={loading}><RefreshCw className="w-4 h-4 inline mr-2" />Обновить</Button>}
       />
+
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs text-[#8E8E93]">Кабинет:</span>
+        {(Object.keys(CABINET_LABELS) as Cabinet[]).map((cab) => (
+          <button key={cab} onClick={() => setCabinet(cab)} disabled={loading}
+            className={`text-xs px-3 py-1.5 rounded-full border transition-colors ${cabinet === cab ? "bg-[#A855F7]/20 border-[#A855F7] text-white" : "bg-[#1C1C1E] border-[#2C2C2E] text-[#8E8E93]"}`}>
+            {CABINET_LABELS[cab]}
+          </button>
+        ))}
+      </div>
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <StatTile label="Объявлений получено" value={String(items.length)} />
@@ -130,6 +186,22 @@ function ListingsView() {
 
       {message && <p className="rounded-xl bg-[#2C2C2E] text-[#8E8E93] p-3 text-sm">{message}</p>}
       {error && <p className="rounded-xl bg-[#3A1C1C] text-[#FF6B5E] p-3 text-sm">{error}</p>}
+
+      {showDetails && (
+        <details className="bg-[#1C1C1E] border border-[#2C2C2E] rounded-xl p-3 text-xs text-[#8E8E93]">
+          <summary className="cursor-pointer select-none text-[#A855F7]">Подробности последней загрузки</summary>
+          <div className="mt-2 space-y-1">
+            <p>Кабинет: {CABINET_LABELS[cabinet]}</p>
+            <p>Эндпоинт: https://api.avito.ru/core/v1/items (без user_id — как в рабочем старом приложении)</p>
+            {meta ? (
+              <pre className="bg-[#0F0F10] border border-[#2C2C2E] rounded-lg p-2 overflow-auto max-h-48 whitespace-pre-wrap">{JSON.stringify(meta, null, 2)}</pre>
+            ) : (
+              <p>Сервер вернул список без метаданных — вероятно, ещё не развёрнута новая версия функции avito-api (см. команды деплоя в чате).</p>
+            )}
+            <p>Ключи никогда не показываются здесь: они остаются в Supabase Secrets.</p>
+          </div>
+        </details>
+      )}
 
       {loading ? <Loading /> : items.length ? (
         <div className="grid gap-3">

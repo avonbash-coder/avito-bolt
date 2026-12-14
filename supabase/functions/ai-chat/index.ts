@@ -1,16 +1,18 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { callLlm, llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
+import { llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
+import { callLlmChain, DEFAULT_BASE_URL, DEFAULT_MODEL } from "../_shared/keys.ts";
 
 /*
  * ai-chat — приём сообщений покупателя, ответ ИИ, лиды и эскалации.
  *
  * СЕКРЕТЫ (задаются в Supabase Dashboard → Edge Functions → Secrets):
  *   APP_SHARED_SECRET — общий секрет приложения (проверяется заголовок X-App-Secret)
- *   AI_API_KEY        — ключ нейросети (Z.ai / другой провайдер)
+ *   AI_API_KEY        — резервный ключ нейросети (Z.ai / другой провайдер)
  *   SITE_ORIGIN       — (необязательно) адрес сайта для строгого CORS
  *
- * Несекретные настройки (base_url, модель, системный промпт) читаются из
- * таблицы settings через service_role. Ключи нигде не логируются.
+ * Ключи ИИ: сначала активные записи таблицы ai_keys (до 10 вариантов,
+ * автопереключение по priority при 1113/1302/1305/5xx), резерв — AI_API_KEY
+ * из Secrets с Base URL/моделью из таблицы settings. Ключи нигде не логируются.
  *
  * Ошибки провайдера возвращаются структурированно:
  *   { error, httpStatus, providerCode, providerMessage, model, endpoint, hint, retried }
@@ -72,19 +74,16 @@ Deno.serve(async (req: Request) => {
     if (chatErr) throw new Error(chatErr.message);
     if (!chat) return jsonResponse({ error: "Чат не найден" }, 404);
 
-    // Несекретные настройки ИИ из таблицы settings
+    // Несекретные настройки ИИ из таблицы settings (резерв для варианта из Secrets)
     const { data: settings } = await supabase
       .from("settings")
       .select("ai_base_url, ai_model, system_prompt")
       .eq("id", 1).maybeSingle();
 
-    // Секретный ключ — только из Secrets, никогда из базы
-    const apiKey = Deno.env.get("AI_API_KEY") ?? "";
-    if (!apiKey) {
-      return jsonResponse({ error: "AI_API_KEY не задан в Supabase Secrets (Edge Functions → Secrets)." }, 400);
-    }
-    const baseUrl = settings?.ai_base_url?.trim() || "https://api.z.ai/api/paas/v4";
-    const model = sanitizeModel(settings?.ai_model?.trim() || "") || "glm-4.7-flash";
+    // Секрет AI_API_KEY читается внутри callLlmChain как РЕЗЕРВ после ключей
+    // из ai_keys; активные ключи несут собственные base_url/model.
+    const fallbackBaseUrl = settings?.ai_base_url?.trim() || DEFAULT_BASE_URL;
+    const fallbackModel = sanitizeModel(settings?.ai_model?.trim() || "") || DEFAULT_MODEL;
 
     let productBlock = "";
     if (chat.product_id) {
@@ -133,10 +132,9 @@ Deno.serve(async (req: Request) => {
       })),
     ];
 
-    const llm = await callLlm({
-      baseUrl,
-      apiKey,
-      model,
+    const llm = await callLlmChain(supabase, {
+      fallbackBaseUrl,
+      fallbackModel,
       payload: { messages: llmMessages, max_tokens: 1024, temperature: 0.5 },
     });
     const reply = llm.content;

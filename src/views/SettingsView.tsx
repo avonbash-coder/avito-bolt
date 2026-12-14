@@ -43,7 +43,7 @@ function SettingsView() {
   }, []);
 
   if (loading) return <div className="flex justify-center py-20 text-[#8E8E93]"><Loader2 className="w-6 h-6 animate-spin" /></div>;
-  if (!settings) return <p className="text-sm text-[#FF6B5E]">Настройки не найдены. Проверьте, что функция settings-api развёрнута и секрет APP_SHARED_SECRET совпадает на сервере и сайте.</p>;
+  if (!settings) return <p className="text-sm text-[#FF6B5E]">Настройки не загрузились. Проверьте по порядку: 1) выполнен ли SQL с таблицами (Supabase → SQL Editor); 2) развёрнута ли функция settings-api (supabase functions deploy settings-api); 3) совпадает ли APP_SHARED_SECRET в Secrets с VITE_APP_SHARED_SECRET в файле .env (после правки .env перезапустите npm run dev). Точный текст ошибки смотрите в консоли браузера: вкладка Network → settings-api → Response — и присылайте его мне.</p>;
 
   const s = settings;
   const set = (patch: Partial<Settings>) => setSettings({ ...settings, ...patch });

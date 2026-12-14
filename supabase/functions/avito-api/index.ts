@@ -1,5 +1,3 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
-
 /*
  * avito-api — прямые запросы к API Авито (объявления, чаты, статистика,
  * отправка сообщений, поисковые запросы).
@@ -55,7 +53,6 @@ Deno.serve(async (req: Request) => {
 
   try {
     const body = await req.json().catch(() => ({}));
-    createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
 
     const second = body.second === true;
     const clientId = (Deno.env.get(second ? "AVITO2_CLIENT_ID" : "AVITO_CLIENT_ID") ?? "").trim();
@@ -63,9 +60,9 @@ Deno.serve(async (req: Request) => {
     const userId = (Deno.env.get(second ? "AVITO2_USER_ID" : "AVITO_USER_ID") ?? "").trim();
 
     if (!clientId || !clientSecret || !userId) {
-      throw new Error(second
+      return jsonResponse({ error: second
         ? "Секреты второго кабинета не заданы: добавьте AVITO2_CLIENT_ID, AVITO2_CLIENT_SECRET и AVITO2_USER_ID в Supabase Secrets."
-        : "Секреты Авито не заданы: добавьте AVITO_CLIENT_ID, AVITO_CLIENT_SECRET и AVITO_USER_ID в Supabase Secrets.");
+        : "Секреты Авито не заданы: добавьте AVITO_CLIENT_ID, AVITO_CLIENT_SECRET и AVITO_USER_ID в Supabase Secrets." }, 400);
     }
 
     const tokenResponse = await fetch("https://api.avito.ru/token", {
@@ -83,7 +80,7 @@ Deno.serve(async (req: Request) => {
     else if (body.action === "stats") data = await api(token, `/stats/v1/accounts/${encodeURIComponent(userId)}/items`);
     else if (body.action === "sendMessage") data = await api(token, `/messenger/v1/accounts/${encodeURIComponent(userId)}/chats/${encodeURIComponent(body.chatId)}/messages/`, { method: "POST", body: JSON.stringify({ message: { text: body.text } }) });
     else if (body.action === "searchQueries") data = await api(token, `/analytics/v1/search_queries`);
-    else throw new Error("Неизвестное действие Авито");
+    else return jsonResponse({ error: "Неизвестное действие Авито" }, 400);
 
     return jsonResponse({ data });
   } catch (error) {

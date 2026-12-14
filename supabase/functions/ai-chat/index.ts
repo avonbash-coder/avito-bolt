@@ -70,7 +70,9 @@ Deno.serve(async (req: Request) => {
   if (denied) return jsonResponse({ error: denied }, 401);
 
   try {
-    const { chatId, message } = await req.json();
+    const body = await req.json().catch(() => null);
+    const chatId = body?.chatId;
+    const message = body?.message;
     if (!chatId || typeof message !== "string" || !message.trim()) {
       return jsonResponse({ error: "Нужны chatId и message" }, 400);
     }

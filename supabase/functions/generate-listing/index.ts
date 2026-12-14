@@ -35,7 +35,9 @@ Deno.serve(async (req: Request) => {
   if (denied) return jsonResponse({ error: denied }, 401);
 
   try {
-    const { productId, variantIds } = await req.json();
+    const body = await req.json().catch(() => null);
+    const productId = body?.productId;
+    const variantIds = body?.variantIds;
     if (!productId) {
       return jsonResponse({ error: "Укажите товар" }, 400);
     }

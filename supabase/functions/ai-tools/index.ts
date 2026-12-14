@@ -41,11 +41,13 @@ Deno.serve(async (req: Request) => {
   if (denied) return jsonResponse({ error: denied }, 401);
 
   try {
-    const { task, params } = await req.json();
+    const body = await req.json().catch(() => null);
+    const task = body?.task;
+    const params = body?.params;
     const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
 
     const apiKey = Deno.env.get("AI_API_KEY") ?? "";
-    if (!apiKey) throw new Error("AI_API_KEY не задан в Supabase Secrets (Edge Functions → Secrets).");
+    if (!apiKey) return jsonResponse({ error: "AI_API_KEY не задан в Supabase Secrets (Edge Functions → Secrets)." }, 400);
 
     const { data: settings } = await supabase
       .from("settings").select("ai_base_url, ai_model, reply_style").eq("id", 1).maybeSingle();
@@ -65,7 +67,7 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ result: "ok", model });
     }
 
-    if (!prompts[task]) throw new Error("Неизвестная задача ИИ");
+    if (typeof task !== "string" || !prompts[task]) return jsonResponse({ error: "Неизвестная задача ИИ" }, 400);
 
     const userText = Object.entries((params ?? {}) as Record<string, unknown>).map(([key, value]) => `${key}: ${String(value)}`).join("\n");
     const result = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {

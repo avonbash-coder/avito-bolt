@@ -49,7 +49,9 @@ Deno.serve(async (req: Request) => {
   if (denied) return jsonResponse({ error: denied }, 401);
 
   try {
-    const { question, mode } = await req.json();
+    const body = await req.json().catch(() => null);
+    const question = body?.question;
+    const mode = body?.mode;
     if (typeof question !== "string" || !question.trim()) {
       return jsonResponse({ error: "Задайте вопрос" }, 400);
     }

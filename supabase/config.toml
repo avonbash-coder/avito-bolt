@@ -2,27 +2,35 @@
 # project_id сюда НЕ вписываем — он появляется автоматически после
 # `supabase link --project-ref ...` и принадлежит только твоей машине.
 #
-# verify_jwt = true: каждая функция проверяет JWT в заголовке Authorization.
-# Фронтенд всегда отправляет Bearer-ключ проекта, поэтому вызовы не ломаются,
-# а «голые» запросы без JWT отбрасываются платформой ещё до кода.
+# verify_jwt = false: платформа НЕ проверяет JWT в заголовке Authorization.
+#
+# Почему так:
+# - фронтенд работает с публичным ключом проекта (anon eyJ... или новый
+#   sb_publishable_...). Новый формат — НЕ JWT, и при verify_jwt = true
+#   шлюз отбрасывает такие запросы ещё ДО кода функции (401/500 «Invalid JWT»).
+#   Официальная рекомендация Supabase: с publishable-ключом функции нужно
+#   деплоить без verify_jwt.
+# - JWT-проверка с публичным ключом ничего не защищает: ключ и так лежит
+#   в браузере. Настоящая защита каждой функции — проверка заголовка
+#   X-App-Secret (секрет APP_SHARED_SECRET) внутри кода.
 
 [functions.ai-chat]
-verify_jwt = true
+verify_jwt = false
 
 [functions.ai-analytics]
-verify_jwt = true
+verify_jwt = false
 
 [functions.generate-listing]
-verify_jwt = true
+verify_jwt = false
 
 [functions.avito-sync]
-verify_jwt = true
+verify_jwt = false
 
 [functions.avito-api]
-verify_jwt = true
+verify_jwt = false
 
 [functions.ai-tools]
-verify_jwt = true
+verify_jwt = false
 
 [functions.settings-api]
-verify_jwt = true
+verify_jwt = false

@@ -1,17 +1,28 @@
+# Конфигурация Supabase CLI для деплоя функций.
+# project_id сюда НЕ вписываем — он появляется автоматически после
+# `supabase link --project-ref ...` и принадлежит только твоей машине.
+#
+# verify_jwt = true: каждая функция проверяет JWT в заголовке Authorization.
+# Фронтенд всегда отправляет Bearer-ключ проекта, поэтому вызовы не ломаются,
+# а «голые» запросы без JWT отбрасываются платформой ещё до кода.
+
 [functions.ai-chat]
-verify_jwt = false
+verify_jwt = true
 
 [functions.ai-analytics]
-verify_jwt = false
+verify_jwt = true
 
 [functions.generate-listing]
-verify_jwt = false
+verify_jwt = true
 
 [functions.avito-sync]
-verify_jwt = false
+verify_jwt = true
 
 [functions.avito-api]
-verify_jwt = false
+verify_jwt = true
 
 [functions.ai-tools]
-verify_jwt = false
+verify_jwt = true
+
+[functions.settings-api]
+verify_jwt = true

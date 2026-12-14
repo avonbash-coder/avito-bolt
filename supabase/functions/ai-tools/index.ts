@@ -1,10 +1,15 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { callLlm, llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
 
 /*
  * ai-tools — сервисные ИИ-задачи (фото, тексты, заголовки, разбор объявления,
  * а также task=ping для проверки связи с ИИ из «Настроек»).
  * СЕКРЕТЫ: APP_SHARED_SECRET, AI_API_KEY, SITE_ORIGIN (необязательно).
  * Несекретные настройки (base_url, модель, стиль ответа) — из таблицы settings.
+ *
+ * Ошибки провайдера возвращаются структурированно:
+ *   { error, httpStatus, providerCode, providerMessage, model, endpoint, hint, retried }
+ * Ключ AI_API_KEY не логируется и не возвращается.
  */
 
 const corsHeaders = {
@@ -52,43 +57,40 @@ Deno.serve(async (req: Request) => {
     const { data: settings } = await supabase
       .from("settings").select("ai_base_url, ai_model, reply_style").eq("id", 1).maybeSingle();
     const baseUrl = settings?.ai_base_url?.trim() || "https://api.z.ai/api/paas/v4";
-    const model = settings?.ai_model?.trim() || "glm-4.6";
+    const model = sanitizeModel(settings?.ai_model?.trim() || "") || "glm-4.7-flash";
 
     if (task === "ping") {
-      const result = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({ model, max_tokens: 8, messages: [{ role: "user", content: "ping" }] }),
+      const result = await callLlm({
+        baseUrl,
+        apiKey,
+        model,
+        payload: { max_tokens: 8, messages: [{ role: "user", content: "ping" }] },
+        // проверочный запрос: 2 попытки (один автоповтор при 1302/1305)
+        attempts: 2,
+        timeoutMs: 30_000,
       });
-      if (!result.ok) throw new Error(`ИИ вернуло ${result.status}`);
-      const data = await result.json();
-      const text = data?.choices?.[0]?.message?.content;
-      if (typeof text !== "string" || !text.trim()) throw new Error("ИИ вернул пустой ответ");
-      return jsonResponse({ result: "ok", model });
+      return jsonResponse({ result: "ok", model: result.model, endpoint: result.endpoint });
     }
 
     if (typeof task !== "string" || !prompts[task]) return jsonResponse({ error: "Неизвестная задача ИИ" }, 400);
 
     const userText = Object.entries((params ?? {}) as Record<string, unknown>).map(([key, value]) => `${key}: ${String(value)}`).join("\n");
-    const result = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model,
+    const result = await callLlm({
+      baseUrl,
+      apiKey,
+      model,
+      payload: {
         temperature: 0.75,
         max_tokens: 1400,
         messages: [
           { role: "system", content: `${prompts[task]} Отвечай на русском. ${settings?.reply_style ? `Стиль продавца: ${settings.reply_style}` : ""}` },
           { role: "user", content: userText },
         ],
-      }),
+      },
     });
-    if (!result.ok) throw new Error(`ИИ вернуло ${result.status}`);
-    const data = await result.json();
-    const text = data?.choices?.[0]?.message?.content;
-    if (typeof text !== "string" || !text.trim()) throw new Error("ИИ вернул пустой ответ");
-    return jsonResponse({ result: text.trim() });
+    return jsonResponse({ result: result.content });
   } catch (error) {
-    return jsonResponse({ error: error instanceof Error ? error.message : String(error) }, 500);
+    const { status, body: payload } = llmErrorPayload(error);
+    return jsonResponse(payload, status);
   }
 });

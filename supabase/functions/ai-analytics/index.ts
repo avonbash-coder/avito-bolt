@@ -1,10 +1,31 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 
+/*
+ * ai-analytics — ответы ИИ на вопросы по аналитике/продажам.
+ * СЕКРЕТЫ: APP_SHARED_SECRET, AI_API_KEY, SITE_ORIGIN (необязательно).
+ * Несекретные настройки ИИ (base_url, модель) читаются из settings через
+ * service_role. Ключ нигде не логируется и не возвращается клиенту.
+ */
+
 const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Origin": Deno.env.get("SITE_ORIGIN") ?? "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey, X-App-Secret",
 };
+
+function jsonResponse(payload: unknown, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status, headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+function accessError(req: Request): string | null {
+  const expected = Deno.env.get("APP_SHARED_SECRET");
+  if (!expected) return "APP_SHARED_SECRET не задан в Supabase Secrets. Добавьте его: Edge Functions → Secrets.";
+  const provided = req.headers.get("x-app-secret");
+  if (provided !== expected) return "Доступ запрещён: неверный X-App-Secret.";
+  return null;
+}
 
 async function callLLM(baseUrl: string, apiKey: string, model: string, messages: { role: string; content: string }[]): Promise<string> {
   const res = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
@@ -23,21 +44,26 @@ Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
+
+  const denied = accessError(req);
+  if (denied) return jsonResponse({ error: denied }, 401);
+
   try {
     const { question, mode } = await req.json();
     if (typeof question !== "string" || !question.trim()) {
-      return new Response(JSON.stringify({ error: "Задайте вопрос" }), {
-        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return jsonResponse({ error: "Задайте вопрос" }, 400);
     }
 
     const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
-    const { data: settings } = await supabase.from("settings").select("*").eq("id", 1).maybeSingle();
-    if (!settings?.ai_api_key) {
-      return new Response(JSON.stringify({ error: "AI ключ не настроен. Добавьте API-ключ в разделе Настройки." }), {
-        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+    const { data: settings } = await supabase
+      .from("settings").select("ai_base_url, ai_model").eq("id", 1).maybeSingle();
+
+    const apiKey = Deno.env.get("AI_API_KEY") ?? "";
+    if (!apiKey) {
+      return jsonResponse({ error: "AI_API_KEY не задан в Supabase Secrets (Edge Functions → Secrets)." }, 400);
     }
+    const baseUrl = settings?.ai_base_url?.trim() || "https://api.z.ai/api/paas/v4";
+    const model = settings?.ai_model?.trim() || "glm-4.6";
 
     const isAnalytics = mode === "analytics";
     const system = isAnalytics
@@ -45,19 +71,15 @@ Deno.serve(async (req: Request) => {
       : `Ты — помощник продавца на Авито. Отвечай на русском языке, кратко и по делу.`;
 
     const answer = await callLLM(
-      settings.ai_base_url, settings.ai_api_key, settings.ai_model,
+      baseUrl, apiKey, model,
       [
         { role: "system", content: system },
         { role: "user", content: question },
       ],
     );
 
-    return new Response(JSON.stringify({ answer }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return jsonResponse({ answer });
   } catch (err) {
-    return new Response(JSON.stringify({ error: err.message || String(err) }), {
-      status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
   }
 });

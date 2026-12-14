@@ -1,17 +1,33 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 
+/*
+ * avito-sync — импорт чатов и сообщений из мессенджера Авито в базу.
+ *
+ * СЕКРЕТЫ: APP_SHARED_SECRET, AVITO_CLIENT_ID, AVITO_CLIENT_SECRET,
+ *          AVITO_USER_ID, SITE_ORIGIN (необязательно).
+ * Раньше ключи читались из таблицы settings — теперь только из Secrets.
+ * Значения секретов не логируются.
+ */
+
 const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Origin": Deno.env.get("SITE_ORIGIN") ?? "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey, X-App-Secret",
 };
 
-/*
-Syncs chats and messages from the Avito messenger API using the seller's
-client credentials. Accepts a POST with optional { chatId } to fetch messages
-for one chat only. Uses settings.avito_client_id / avito_client_secret /
-avito_user_id stored in the settings table.
-*/
+function jsonResponse(payload: unknown, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status, headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+function accessError(req: Request): string | null {
+  const expected = Deno.env.get("APP_SHARED_SECRET");
+  if (!expected) return "APP_SHARED_SECRET не задан в Supabase Secrets. Добавьте его: Edge Functions → Secrets.";
+  const provided = req.headers.get("x-app-secret");
+  if (provided !== expected) return "Доступ запрещён: неверный X-App-Secret.";
+  return null;
+}
 
 type AvitoMessage = {
   id: string;
@@ -55,26 +71,32 @@ Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
+
+  const denied = accessError(req);
+  if (denied) return jsonResponse({ error: denied }, 401);
+
   try {
     const body = await req.json().catch(() => ({}));
     const chatIdFilter: string | undefined = body?.chatId;
 
     const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
-    const { data: settings } = await supabase.from("settings").select("*").eq("id", 1).maybeSingle();
-    if (!settings?.avito_client_id || !settings?.avito_client_secret) {
-      return new Response(JSON.stringify({ error: "Ключи Авито не настроены. Заполните их в разделе Настройки." }), {
-        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+
+    const clientId = (Deno.env.get("AVITO_CLIENT_ID") ?? "").trim();
+    const clientSecret = (Deno.env.get("AVITO_CLIENT_SECRET") ?? "").trim();
+    const avitoUserId = (Deno.env.get("AVITO_USER_ID") ?? "").trim();
+
+    if (!clientId || !clientSecret || !avitoUserId) {
+      return jsonResponse({ error: "Секреты Авито не заданы: добавьте AVITO_CLIENT_ID, AVITO_CLIENT_SECRET и AVITO_USER_ID в Supabase Secrets." }, 400);
     }
 
-    const token = await getAccessToken(settings.avito_client_id, settings.avito_client_secret);
+    const token = await getAccessToken(clientId, clientSecret);
     const authHeaders = { Authorization: `Bearer ${token}` };
 
     let chats: AvitoChat[] = [];
     if (chatIdFilter) {
       chats = [{ id: chatIdFilter }];
     } else {
-      const res = await fetch("https://api.avito.ru/messenger/v2/accounts/" + settings.avito_user_id + "/chats?unread_only=false&limit=25", {
+      const res = await fetch("https://api.avito.ru/messenger/v2/accounts/" + avitoUserId + "/chats?unread_only=false&limit=25", {
         headers: authHeaders,
       });
       if (!res.ok) throw new Error(`Avito chats error ${res.status}: ${(await res.text()).slice(0, 300)}`);
@@ -107,7 +129,7 @@ Deno.serve(async (req: Request) => {
 
       // fetch messages
       const msgRes = await fetch(
-        `https://api.avito.ru/messenger/v3/accounts/${settings.avito_user_id}/chats/${avitoChatId}/messages/?limit=50`,
+        `https://api.avito.ru/messenger/v3/accounts/${avitoUserId}/chats/${avitoChatId}/messages/?limit=50`,
         { headers: authHeaders },
       );
       if (!msgRes.ok) continue; // skip chat on error but keep syncing others
@@ -117,7 +139,7 @@ Deno.serve(async (req: Request) => {
       for (const m of messages) {
         const text = extractText(m.content).trim();
         if (!text) continue;
-        // dedupe by chat + role + text + rough time (no unique index on external id)
+        // dedupe by chat + role + text (no unique index on external id)
         const { data: existing } = await supabase
           .from("messages")
           .select("id")
@@ -138,12 +160,8 @@ Deno.serve(async (req: Request) => {
       await supabase.from("chats").update({ updated_at: new Date().toISOString() }).eq("id", localChat.id);
     }
 
-    return new Response(JSON.stringify({ importedChats, importedMessages }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return jsonResponse({ importedChats, importedMessages });
   } catch (err) {
-    return new Response(JSON.stringify({ error: err.message || String(err) }), {
-      status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
   }
 });

@@ -1,6 +1,6 @@
 /*
  * avito-api — прямые запросы к API Авито (объявления, чаты, статистика,
- * отправка сообщений, поисковые запросы).
+ * отправка сообщений, поисковые запросы, смена цены, услуги продвижения).
  *
  * СЕКРЕТЫ (Supabase Dashboard → Edge Functions → Secrets):
  *   APP_SHARED_SECRET    — общий секрет приложения
@@ -80,6 +80,27 @@ Deno.serve(async (req: Request) => {
     else if (body.action === "stats") data = await api(token, `/stats/v1/accounts/${encodeURIComponent(userId)}/items`);
     else if (body.action === "sendMessage") data = await api(token, `/messenger/v1/accounts/${encodeURIComponent(userId)}/chats/${encodeURIComponent(body.chatId)}/messages/`, { method: "POST", body: JSON.stringify({ message: { text: body.text } }) });
     else if (body.action === "searchQueries") data = await api(token, `/analytics/v1/search_queries`);
+    else if (body.action === "setPrice") {
+      // POST /core/v1/items/{item_id}/update_price — тело { price: integer }
+      const itemId = Number(body.itemId);
+      const price = Math.round(Number(body.price));
+      if (!Number.isFinite(itemId) || itemId <= 0) return jsonResponse({ error: "Не указан идентификатор объявления (itemId)." }, 400);
+      if (!Number.isFinite(price) || price <= 0) return jsonResponse({ error: "Цена должна быть положительным числом." }, 400);
+      data = await api(token, `/core/v1/items/${itemId}/update_price`, { method: "POST", body: JSON.stringify({ price }) });
+    }
+    else if (body.action === "itemInfo") {
+      // GET /core/v1/accounts/{user_id}/items/{item_id}/ — название, описание, цена и т.д.
+      const itemId = Number(body.itemId);
+      if (!Number.isFinite(itemId) || itemId <= 0) return jsonResponse({ error: "Не указан идентификатор объявления (itemId)." }, 400);
+      data = await api(token, `/core/v1/accounts/${encodeURIComponent(userId)}/items/${itemId}/`);
+    }
+    else if (body.action === "vasPrices") {
+      // POST /core/v1/accounts/{user_id}/price/vas — цены услуг продвижения (VAS) для объявления.
+      // Только ЧТЕНИЕ цен: применять услуги (списание денег) помощник не будет.
+      const itemId = Number(body.itemId);
+      if (!Number.isFinite(itemId) || itemId <= 0) return jsonResponse({ error: "Не указан идентификатор объявления (itemId)." }, 400);
+      data = await api(token, `/core/v1/accounts/${encodeURIComponent(userId)}/price/vas`, { method: "POST", body: JSON.stringify({ item_ids: [itemId] }) });
+    }
     else return jsonResponse({ error: "Неизвестное действие Авито" }, 400);
 
     return jsonResponse({ data });

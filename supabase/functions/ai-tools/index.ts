@@ -1,0 +1,30 @@
+import { createClient } from "npm:@supabase/supabase-js@2";
+const corsHeaders = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS", "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey" };
+const prompts: Record<string, string> = { photoAdvice: "Ты эксперт по фото товаров для Авито. Дай практичные рекомендации по фону, свету, ракурсам, количеству фото и порядку кадров.", uniquify: "Ты копирайтер Авито. Перепиши текст живо и уникально, сохрани все факты, размеры, цвета, цену и материал.", headlines: "Ты SEO-специалист Авито. Предложи 10 заголовков до 50 символов, используя популярные поисковые фразы.", analyzeListing: "Ты эксперт по продажам на Авито. Разбери объявление: сильные стороны, слабые места, что исправить, оценка из 10." };
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") return new Response(null, { status: 200, headers: corsHeaders });
+  try {
+    const { task, params } = await req.json();
+    const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+    if (task === "ping") {
+      const { data: s } = await supabase.from("settings").select("ai_base_url,ai_model,ai_api_key").eq("id", 1).maybeSingle();
+      if (!s?.ai_api_key) throw new Error("Добавьте API-ключ ИИ в настройках.");
+      const result = await fetch(`${s.ai_base_url.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${s.ai_api_key}` }, body: JSON.stringify({ model: s.ai_model, max_tokens: 8, messages: [{ role: "user", content: "ping" }] }) });
+      if (!result.ok) throw new Error(`ИИ вернуло ${result.status}`);
+      const data = await result.json();
+      const text = data?.choices?.[0]?.message?.content;
+      if (typeof text !== "string" || !text.trim()) throw new Error("ИИ вернул пустой ответ");
+      return new Response(JSON.stringify({ result: "ok", model: s.ai_model }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+    if (!prompts[task]) throw new Error("Неизвестная задача ИИ");
+    const { data: settings } = await supabase.from("settings").select("ai_base_url,ai_model,ai_api_key,reply_style").eq("id", 1).maybeSingle();
+    if (!settings?.ai_api_key) throw new Error("Добавьте API-ключ ИИ в настройках.");
+    const userText = Object.entries((params ?? {}) as Record<string, unknown>).map(([key, value]) => `${key}: ${String(value)}`).join("\n");
+    const result = await fetch(`${settings.ai_base_url.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${settings.ai_api_key}` }, body: JSON.stringify({ model: settings.ai_model, temperature: 0.75, max_tokens: 1400, messages: [{ role: "system", content: `${prompts[task]} Отвечай на русском. ${settings.reply_style ? `Стиль продавца: ${settings.reply_style}` : ""}` }, { role: "user", content: userText }] }) });
+    if (!result.ok) throw new Error(`ИИ вернуло ${result.status}`);
+    const data = await result.json();
+    const text = data?.choices?.[0]?.message?.content;
+    if (typeof text !== "string" || !text.trim()) throw new Error("ИИ вернул пустой ответ");
+    return new Response(JSON.stringify({ result: text.trim() }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+  } catch (error) { return new Response(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }); }
+});

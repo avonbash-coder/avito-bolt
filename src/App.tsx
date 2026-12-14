@@ -1,0 +1,254 @@
+import { useState } from "react";
+import {
+  BarChart3, Bell, ClipboardList, Eye, FileText, Heart, Home, Image, LayoutDashboard,
+  MessageCircle, MessageSquareText, PackageOpen, Plus, PlusSquare, RotateCcw, Search, Settings,
+  ShoppingBag, Sparkles, Type, User, Users2, WalletCards,
+} from "lucide-react";
+import ChatView from "@/views/ChatView";
+import ListingsView from "@/views/ListingsView";
+import OrdersView from "@/views/OrdersView";
+import DemandView from "@/views/DemandView";
+import StatsView from "@/views/StatsView";
+import WaitlistView from "@/views/WaitlistView";
+import ReviewsView from "@/views/ReviewsView";
+import ReturnsView from "@/views/ReturnsView";
+import IncomeView from "@/views/IncomeView";
+import StockView from "@/views/StockView";
+import AiToolsView from "@/views/AiToolsView";
+import SettingsView from "@/views/SettingsView";
+import ProductsView from "@/views/ProductsView";
+
+type MenuItem = { id: string; label: string; icon: typeof LayoutDashboard };
+type Tab = "home" | "chats" | "stock" | "listings" | "profile";
+
+const menuGroups: { title: string; items: MenuItem[] }[] = [
+  {
+    title: "ТОРГОВЛЯ И КЛИЕНТЫ",
+    items: [
+      { id: "listings", label: "Мои объявления", icon: LayoutDashboard },
+      { id: "manage", label: "Работа с объявлениями", icon: ClipboardList },
+      { id: "chat", label: "Сообщения с ИИ", icon: MessageSquareText },
+      { id: "orders", label: "Заказы и заявки", icon: PackageOpen },
+      { id: "waitlist", label: "Лист ожидания", icon: Users2 },
+    ],
+  },
+  {
+    title: "АНАЛИТИКА И ПРОДВИЖЕНИЕ",
+    items: [
+      { id: "demand", label: "Аналитика спроса", icon: Search },
+      { id: "stats", label: "Статистика", icon: BarChart3 },
+      { id: "analyze", label: "Анализ объявлений", icon: Sparkles },
+    ],
+  },
+  {
+    title: "ФИНАНСЫ И СКЛАД",
+    items: [
+      { id: "income", label: "Доход", icon: WalletCards },
+      { id: "stock", label: "Склад", icon: PackageOpen },
+      { id: "returns", label: "Возвраты на склад", icon: RotateCcw },
+    ],
+  },
+  {
+    title: "ИИ И КОНТЕНТ",
+    items: [
+      { id: "photo", label: "Уникализация фото", icon: Image },
+      { id: "text", label: "Уникализация текстов", icon: Type },
+      { id: "headlines", label: "Подбор заголовков", icon: FileText },
+    ],
+  },
+  {
+    title: "РЕПУТАЦИЯ И НАСТРОЙКИ",
+    items: [
+      { id: "reviews", label: "Отзывы", icon: Heart },
+      { id: "settings", label: "Настройки", icon: Settings },
+    ],
+  },
+];
+
+function tabView(id: string): () => JSX.Element {
+  switch (id) {
+    case "listings": return ListingsView;
+    case "manage": return ProductsView;
+    case "chat": return ChatView;
+    case "orders": return OrdersView;
+    case "waitlist": return WaitlistView;
+    case "demand": return DemandView;
+    case "stats": return StatsView;
+    case "analyze": return () => <AiToolsView initialTask="analyzeListing" />;
+    case "income": return IncomeView;
+    case "stock": return StockView;
+    case "returns": return ReturnsView;
+    case "photo": return () => <AiToolsView initialTask="photoAdvice" />;
+    case "text": return () => <AiToolsView initialTask="uniquify" />;
+    case "headlines": return () => <AiToolsView initialTask="headlines" />;
+    case "reviews": return ReviewsView;
+    case "settings": return SettingsView;
+    default: return SettingsView;
+  }
+}
+
+function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: (id: string) => void }) {
+  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
+  const [loading, setLoading] = useState(false);
+  const [updatedAt, setUpdatedAt] = useState<string>("");
+  const [orders, setOrders] = useState(0);
+  const [unread, setUnread] = useState(0);
+
+  async function refresh() {
+    setLoading(true);
+    try {
+      const { supabase } = await import("@/lib/db");
+      const { avitoApi } = await import("@/lib/api");
+      const result = await avitoApi<Record<string, unknown>[]>("items");
+      const data = Array.isArray(result.data) ? result.data : [];
+      setItems(data);
+      setUpdatedAt(new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }));
+      const [{ count: ordersCount }, { count: unreadCount }] = await Promise.all([
+        supabase.from("orders").select("*", { count: "exact", head: true }).eq("status", "new"),
+        supabase.from("chats").select("*", { count: "exact", head: true }).eq("needs_attention", true),
+      ]);
+      setOrders(ordersCount ?? 0);
+      setUnread(unreadCount ?? 0);
+    } catch {
+      // пусто — показываем прочерки
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  const totalViews = items.reduce((sum, item) => sum + Number(item.views ?? 0), 0);
+  const totalContacts = items.reduce((sum, item) => sum + Number(item.contacts ?? 0), 0);
+  const activeCount = items.filter((item) => item.status === "active" || item.status === "Активно").length;
+
+  return (
+    <div className="space-y-5">
+      <div className="flex items-center justify-between">
+        <h1 className="text-2xl font-semibold text-white">Стерлитамак</h1>
+        <div className="relative">
+          <Bell className="w-6 h-6 text-white" />
+          {unread > 0 && <span className="absolute -top-1 -right-1 bg-[#FF3B30] text-white text-[10px] w-4 h-4 rounded-full flex items-center justify-center">{unread}</span>}
+        </div>
+      </div>
+      <div className="relative">
+        <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#8E8E93]" />
+        <input placeholder="Поиск" className="field pl-9 rounded-xl bg-[#1C1C1E] border-none" />
+      </div>
+      <div className="grid grid-cols-2 gap-3">
+        <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Заказы</p><p className="text-2xl font-semibold mt-1 text-white">{orders}</p></div>
+        <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Доход</p><p className="text-2xl font-semibold mt-1 text-white">0 ₽</p></div>
+        <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Остаток</p><p className="text-2xl font-semibold mt-1 text-white">{items.length || 0}</p></div>
+        <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Непрочитанные</p><p className="text-2xl font-semibold mt-1 text-white">{unread}</p></div>
+      </div>
+      <button onClick={refresh} disabled={loading} className="w-full py-3 rounded-full bg-[#A855F7] text-white text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-50">
+        {loading ? <Sparkles className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />} Обновить данные
+      </button>
+      <button onClick={onOpenChats} className="w-full py-3 rounded-full bg-[#2C2C2E] text-white text-sm font-medium flex items-center justify-center gap-2">
+        <MessageCircle className="w-4 h-4" /> Открыть чаты
+      </button>
+      <div className="flex items-center justify-between">
+        <h2 className="text-lg font-semibold text-white">Мои объявления</h2>
+        <button onClick={refresh} className="text-xs px-3 py-1.5 rounded-full bg-[#2C2C2E] text-white">Обновить</button>
+      </div>
+      {updatedAt && <p className="text-xs text-[#8E8E93]">Обновлено: {updatedAt}</p>}
+      {items.length > 0 && <p className="text-xs text-[#8E8E93]">Всего: {items.length} (Активных: {activeCount}) · За 30 дней: {totalViews} просм. · {totalContacts} конт.</p>}
+      {items.length ? items.map((item, index) => (
+        <div key={String(item.id ?? index)} className="bg-[#1C1C1E] rounded-2xl p-4 flex items-center gap-4">
+          <div className="w-12 h-12 rounded-xl bg-[#2C2C2E] flex items-center justify-center text-[#8E8E93]"><ShoppingBag className="w-5 h-5" /></div>
+          <div className="flex-1 min-w-0">
+            <p className="text-sm font-medium text-white truncate">{String(item.title ?? item.name ?? "Без названия")}</p>
+            <p className="text-xs text-[#8E8E93] mt-1 flex items-center gap-3"><span>{Number(item.price ?? 0)} ₽</span><span className="flex items-center gap-1"><Eye className="w-3.5 h-3.5" />{String(item.views ?? 0)}</span><span className="flex items-center gap-1"><MessageCircle className="w-3.5 h-3.5" />{String(item.contacts ?? 0)}</span></p>
+          </div>
+          <span className="text-[10px] bg-[#A855F7] text-white px-2 py-0.5 rounded-full">АКТИВНО</span>
+        </div>
+      )) : <p className="text-sm text-[#8E8E93]">Нажмите «Обновить данные», чтобы загрузить объявления из Авито.</p>}
+      <button onClick={() => onOpen("listings")} className="text-xs text-[#A855F7]">Открыть все объявления →</button>
+    </div>
+  );
+}
+
+function ProfileScreen({ onOpen }: { onOpen: (id: string) => void }) {
+  return (
+    <div className="space-y-5 pb-4">
+      <h1 className="text-2xl font-semibold text-white">Лера ›</h1>
+      <div className="grid grid-cols-2 gap-3">
+        <div className="bg-[#1C1C1E] rounded-2xl p-4">
+          <p className="text-2xl font-semibold text-white">5,0 <span className="text-yellow-400 text-base">★★★★★</span></p>
+          <p className="text-xs text-[#8E8E93] mt-2">19 отзывов</p>
+        </div>
+        <div className="bg-[#1C1C1E] rounded-2xl p-4">
+          <p className="text-2xl font-semibold text-white">71%</p>
+          <div className="h-2 bg-[#2C2C2E] rounded-full mt-2 overflow-hidden"><div className="h-full bg-[#00D26A] rounded-full" style={{ width: "71%" }} /></div>
+          <p className="text-xs text-[#8E8E93] mt-2">Уровень сервиса</p>
+        </div>
+      </div>
+      <div className="bg-[#1C1C1E] rounded-2xl p-4">
+        <p className="text-xs text-[#8E8E93]">Кошелёк</p>
+        <p className="text-2xl font-semibold text-white mt-1">67 ₽</p>
+        <p className="text-xs text-[#8E8E93]">0 бонусов</p>
+      </div>
+      {menuGroups.map((group) => (
+        <div key={group.title}>
+          <p className="text-[10px] uppercase tracking-[.16em] text-[#8E8E93] mb-2 px-1">{group.title}</p>
+          <div className="bg-[#1C1C1E] rounded-2xl overflow-hidden">
+            {group.items.map((item, index) => (
+              <button key={item.id} onClick={() => onOpen(item.id)} className={`w-full flex items-center gap-3 px-4 py-4 text-left hover:bg-[#2C2C2E] transition-colors ${index > 0 ? "border-t border-[#2C2C2E]" : ""}`}>
+                <item.icon className="w-5 h-5 text-[#8E8E93]" />
+                <span className="text-sm text-white flex-1">{item.label}</span>
+                <span className="text-[#48484A]">›</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function App() {
+  const [tab, setTab] = useState<Tab>("home");
+  const [menuItem, setMenuItem] = useState<string | null>(null);
+
+  const tabs: { id: Tab; icon: typeof Home; label: string }[] = [
+    { id: "home", icon: Home, label: "Главная" },
+    { id: "chats", icon: MessageCircle, label: "Чаты" },
+    { id: "stock", icon: PackageOpen, label: "Склад" },
+    { id: "listings", icon: PlusSquare, label: "Объявления" },
+    { id: "profile", icon: User, label: "Меню" },
+  ];
+
+  function openMenu(id: string) {
+    setMenuItem(id);
+  }
+
+  return (
+    <div className="min-h-screen bg-black text-white flex justify-center">
+      <div className="w-full max-w-md flex flex-col min-h-screen relative">
+        <main className="flex-1 overflow-y-auto p-4 pb-24">
+          {menuItem ? (() => { const View = tabView(menuItem); return <View />; })()
+            : tab === "home" ? <HomeScreen onOpenChats={() => setTab("chats")} onOpen={openMenu} />
+            : tab === "chats" ? <ChatView />
+            : tab === "stock" ? <StockView />
+            : tab === "listings" ? <ListingsView />
+            : <ProfileScreen onOpen={openMenu} />}
+        </main>
+        {menuItem && (
+          <div className="fixed top-0 left-0 right-0 z-40 max-w-md mx-auto bg-[#1C1C1E] px-4 py-3 flex items-center gap-3">
+            <button onClick={() => setMenuItem(null)} className="text-white text-lg">‹</button>
+            <span className="text-sm text-white">{menuGroups.flatMap((g) => g.items).find((i) => i.id === menuItem)?.label ?? ""}</span>
+          </div>
+        )}
+        {!menuItem && (
+          <nav className="fixed bottom-0 left-0 right-0 z-40 max-w-md mx-auto bg-[#1C1C1E] border-t border-[#2C2C2E] flex">
+            {tabs.map(({ id, icon: Icon, label }) => (
+              <button key={id} onClick={() => { setMenuItem(null); setTab(id); }} className={`flex-1 flex flex-col items-center py-3 gap-1 transition-colors ${tab === id ? "text-[#A855F7]" : "text-[#8E8E93]"}`}>
+                <Icon className="w-6 h-6" />
+                <span className="text-[10px]">{label}</span>
+              </button>
+            ))}
+          </nav>
+        )}
+      </div>
+    </div>
+  );
+}
+export default App;

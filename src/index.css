@@ -1,0 +1,27 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-black text-white;
+  }
+}
+
+@layer components {
+  .field {
+    @apply w-full rounded-lg border border-[#3A3A3C] bg-[#2C2C2E] px-3 py-2 text-sm text-white outline-none transition-colors placeholder:text-[#8E8E93] focus:border-[#A855F7] focus:ring-2 focus:ring-[#A855F7]/30;
+  }
+
+  .label {
+    @apply text-xs font-medium text-[#8E8E93];
+  }
+
+  .btn-primary {
+    @apply px-5 py-2.5 rounded-full bg-[#A855F7] text-white text-sm font-medium hover:bg-[#9333EA] transition-colors disabled:opacity-50;
+  }
+
+  .btn-secondary {
+    @apply px-5 py-2.5 rounded-full bg-[#2C2C2E] text-white text-sm font-medium hover:bg-[#3A3A3C] transition-colors disabled:opacity-50;
+  }
+}

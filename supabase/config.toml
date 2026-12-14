@@ -1,0 +1,17 @@
+[functions.ai-chat]
+verify_jwt = false
+
+[functions.ai-analytics]
+verify_jwt = false
+
+[functions.generate-listing]
+verify_jwt = false
+
+[functions.avito-sync]
+verify_jwt = false
+
+[functions.avito-api]
+verify_jwt = false
+
+[functions.ai-tools]
+verify_jwt = false

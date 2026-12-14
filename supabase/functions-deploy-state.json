@@ -1,0 +1,29 @@
+{
+  "projectId": "73656505",
+  "functions": {
+    "ai-analytics": {
+      "hasChanged": false,
+      "hash": "0b69561b041cfeb7aa926e6a82adab2cfca86848b84389e05ba36a313ca5ecbe"
+    },
+    "ai-chat": {
+      "hasChanged": false,
+      "hash": "e3fc34c0faa41ec66cf110fe4ddf651ebc424adf950fcb7349e992810325c4a6"
+    },
+    "ai-tools": {
+      "hasChanged": false,
+      "hash": "ee8102ccf603b2015d13d77226a6d43d672006c8e55ed79c5eb803757bbfd154"
+    },
+    "avito-api": {
+      "hasChanged": false,
+      "hash": "985888dff74013e9dd0bb2d5ac9f513677854c4cfaa6bee04e8c03523d4771ad"
+    },
+    "avito-sync": {
+      "hasChanged": false,
+      "hash": "f3a0a01633aa4022027596a55375b3b96577322bd540e40b49e2d56c81615224"
+    },
+    "generate-listing": {
+      "hasChanged": false,
+      "hash": "1317063bf3348baf756f98f379c9d0d9968594f65285b3d2384dcfa6cc1f7153"
+    }
+  }
+}

@@ -18,13 +18,10 @@ type LoadMeta = {
   cabinet?: "main" | "second";
 };
 
-type Cabinet = "main" | "second";
 type SortMode = "default" | "views" | "priceAsc" | "priceDesc" | "title";
 
-const CABINETS: { id: Cabinet; label: string }[] = [
-  { id: "main", label: "Основной" },
-  { id: "second", label: "Второй" },
-];
+// Раздел работает только с основным кабинетом (AVITO_*). Ключи второго
+// кабинета (AVITO2_*) используются исключительно в «Аналитике спроса».
 
 // Подписи статусов Авито (core/v1). Вкладка появляется только если статус
 // реально пришёл в ответе API.
@@ -102,7 +99,6 @@ function ListingsView() {
   const [copied, setCopied] = useState("");
   const [error, setError] = useState("");
   const [meta, setMeta] = useState<LoadMeta | null>(null);
-  const [cabinet, setCabinet] = useState<Cabinet>("main");
   const [showDetails, setShowDetails] = useState(false);
   const [query, setQuery] = useState("");
   const [showSort, setShowSort] = useState(false);
@@ -110,18 +106,17 @@ function ListingsView() {
   const [activeStatus, setActiveStatus] = useState<string | null>(null);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
-  const load = useCallback(async (cab: Cabinet = cabinet) => {
+  const load = useCallback(async () => {
     setLoading(true); setMessage(""); setError(""); setSelected(null); setVasInfo(""); setPriceResult(""); setMeta(null); setActiveStatus(null);
-    const payload = cab === "second" ? { second: true } : {};
     try {
       // itemsWithStats: объявления + просмотры/контакты за 30 дней одним вызовом.
       // Если функция ещё не развёрнута (старая версия на сервере) — откатываемся на items.
       let result: { data?: unknown };
       try {
-        result = await avitoApi<unknown>("itemsWithStats", payload);
+        result = await avitoApi<unknown>("itemsWithStats", {});
       } catch (first) {
         if (first instanceof ApiError && /Неизвестное действие/i.test(first.message)) {
-          result = await avitoApi<unknown>("items", payload);
+          result = await avitoApi<unknown>("items", {});
         } else throw first;
       }
       const raw = result.data as
@@ -138,7 +133,7 @@ function ListingsView() {
       setItems(list);
       setMeta(Array.isArray(raw) ? null : (raw?.meta ?? null));
       if (!list.length) {
-        setMessage(`Авито вернуло ответ без объявлений (${CABINETS.find((c) => c.id === cab)?.label ?? ""} кабинет). Чаще всего ключи выпущены на другой кабинет или в нём сейчас нет объявлений. Попробуйте другой кабинет и загляните в «Подробности».`);
+        setMessage("Авито вернуло ответ без объявлений. Чаще всего ключи выпущены на другой кабинет или в нём сейчас нет объявлений. Загляните в «Подробности».");
         setShowDetails(true);
       }
     } catch (e) {
@@ -149,9 +144,9 @@ function ListingsView() {
       setShowDetails(e instanceof ApiError);
     }
     finally { setLoading(false); }
-  }, [cabinet]);
+  }, []);
 
-  useEffect(() => { load(cabinet); supabase.from("products").select("*").order("name").then(({ data }) => setProducts(data ?? [])); }, [load, cabinet]);
+  useEffect(() => { load(); supabase.from("products").select("*").order("name").then(({ data }) => setProducts(data ?? [])); }, [load]);
 
   // Реальные статусы из ответа Авито: вкладки только для тех, что пришли.
   const statuses = useMemo(() => {
@@ -249,19 +244,11 @@ function ListingsView() {
 
   return (
     <div className="space-y-4">
-      {/* Шапка: по центру заголовок, по краям — кабинеты и «Обновить» */}
-      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 pt-1">
-        <div className="flex gap-1.5">
-          {CABINETS.map((c) => (
-            <button key={c.id} onClick={() => setCabinet(c.id)} disabled={loading}
-              className={`text-[11px] px-2.5 py-1.5 rounded-full whitespace-nowrap transition-colors ${cabinet === c.id ? "bg-[#A855F7] text-white" : "bg-[#1C1C1E] text-[#8E8E93]"}`}>
-              {c.label}
-            </button>
-          ))}
-        </div>
+      {/* Шапка: заголовок слева, «Обновить» справа (только основной кабинет) */}
+      <div className="flex items-center justify-between gap-2 pt-1">
         <h1 className="text-xl font-bold text-white whitespace-nowrap">Мои объявления</h1>
         <div className="flex justify-end">
-          <button onClick={() => load(cabinet)} disabled={loading} title="Обновить" aria-label="Обновить"
+          <button onClick={() => load()} disabled={loading} title="Обновить" aria-label="Обновить"
             className="w-9 h-9 rounded-full bg-[#242426] flex items-center justify-center text-white disabled:opacity-50">
             {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
           </button>
@@ -315,7 +302,7 @@ function ListingsView() {
         <details className="bg-[#1C1C1E] border border-[#2C2C2E] rounded-xl p-3 text-xs text-[#8E8E93]">
           <summary className="cursor-pointer select-none text-[#A855F7]">Подробности последней загрузки</summary>
           <div className="mt-2 space-y-1">
-            <p>Кабинет: {CABINETS.find((c) => c.id === cabinet)?.label}</p>
+            <p>Кабинет: основной (AVITO_*). Переключения кабинетов здесь больше нет — второй аккаунт используется только в «Аналитике спроса».</p>
             <p>Эндпоинт: https://api.avito.ru/core/v1/items (без user_id — как в рабочем старом приложении)</p>
             {meta ? (
               <pre className="bg-[#0F0F10] border border-[#2C2C2E] rounded-lg p-2 overflow-auto max-h-48 whitespace-pre-wrap">{JSON.stringify(meta, null, 2)}</pre>

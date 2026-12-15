@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import {
-  BarChart3, Bell, ClipboardList, Eye, FileText, Heart, Home, Image, LayoutDashboard,
-  MessageCircle, MessageSquareText, Package, PackageOpen, Plus, PlusSquare, RotateCcw, Search, Settings,
+  BarChart3, Bell, BookOpen, ClipboardList, Eye, FileText, Heart, Home, Image, LayoutDashboard,
+  MessageCircle, MessageSquareText, Package, PackageOpen, Plus, RotateCcw, Search, Settings,
   ShoppingBag, Sparkles, Type, User, Users2, WalletCards,
 } from "lucide-react";
 import ChatView from "@/views/ChatView";
 import ListingsView from "@/views/ListingsView";
+import AiHubView from "@/views/AiHubView";
+import KnowledgeView from "@/views/KnowledgeView";
 import OrdersView from "@/views/OrdersView";
 import DemandView from "@/views/DemandView";
 import StatsView from "@/views/StatsView";
@@ -20,7 +22,7 @@ import ProductsView from "@/views/ProductsView";
 import { supabase } from "@/lib/db";
 
 type MenuItem = { id: string; label: string; icon: typeof LayoutDashboard };
-type Tab = "home" | "chats" | "stock" | "listings" | "profile";
+type Tab = "home" | "chats" | "stock" | "ai" | "profile";
 
 const menuGroups: { title: string; items: MenuItem[] }[] = [
   {
@@ -53,6 +55,7 @@ const menuGroups: { title: string; items: MenuItem[] }[] = [
   {
     title: "ИИ И КОНТЕНТ",
     items: [
+      { id: "knowledge", label: "База знаний", icon: BookOpen },
       { id: "photo", label: "Уникализация фото", icon: Image },
       { id: "text", label: "Уникализация текстов", icon: Type },
       { id: "headlines", label: "Подбор заголовков", icon: FileText },
@@ -85,6 +88,7 @@ function tabView(id: string): () => JSX.Element {
     case "text": return () => <AiToolsView initialTask="uniquify" />;
     case "headlines": return () => <AiToolsView initialTask="headlines" />;
     case "reviews": return ReviewsView;
+    case "knowledge": return KnowledgeView;
     case "settings": return SettingsView;
     default: return SettingsView;
   }
@@ -152,8 +156,8 @@ function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: 
       </div>
       <div className="grid grid-cols-2 gap-3">
         <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Заказы</p><p className="text-2xl font-semibold mt-1 text-white">{orders}</p></div>
-        <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Доход</p><p className="text-2xl font-semibold mt-1 text-white">0 ₽</p></div>
-        <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Остаток</p><p className="text-2xl font-semibold mt-1 text-white">{items.length || 0}</p></div>
+        <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Активные</p><p className="text-2xl font-semibold mt-1 text-white">{activeCount}</p></div>
+        <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Объявления</p><p className="text-2xl font-semibold mt-1 text-white">{items.length || 0}</p></div>
         <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Непрочитанные</p><p className="text-2xl font-semibold mt-1 text-white">{unread}</p></div>
       </div>
       <button onClick={refresh} disabled={loading} className="w-full py-3 rounded-full bg-[#A855F7] text-white text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-50">
@@ -175,7 +179,7 @@ function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: 
             <p className="text-sm font-medium text-white truncate">{String(item.title ?? item.name ?? "Без названия")}</p>
             <p className="text-xs text-[#8E8E93] mt-1 flex items-center gap-3"><span>{Number(item.price ?? 0)} ₽</span><span className="flex items-center gap-1"><Eye className="w-3.5 h-3.5" />{String(item.views ?? 0)}</span><span className="flex items-center gap-1"><MessageCircle className="w-3.5 h-3.5" />{String(item.contacts ?? 0)}</span></p>
           </div>
-          <span className="text-[10px] bg-[#A855F7] text-white px-2 py-0.5 rounded-full">АКТИВНО</span>
+          <span className="text-[10px] bg-[#A855F7] text-white px-2 py-0.5 rounded-full uppercase">{String(item.status ?? "—")}</span>
         </div>
       )) : <p className="text-sm text-[#8E8E93]">Нажмите «Обновить данные», чтобы загрузить объявления из Авито.</p>}
       <button onClick={() => onOpen("listings")} className="text-xs text-[#A855F7]">Открыть все объявления →</button>
@@ -184,25 +188,32 @@ function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: 
 }
 
 function ProfileScreen({ onOpen }: { onOpen: (id: string) => void }) {
+  // Реальные счётчики из базы: заказы/отзывы/лист ожидания/возвраты.
+  // Рейтинг и кошелёк Авито через API недоступны — фейковых цифр не показываем.
+  const [counts, setCounts] = useState({ orders: 0, reviews: 0, waitlist: 0, returns: 0 });
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const [o, r, w, ret] = await Promise.all([
+        supabase.from("orders").select("id", { count: "exact", head: true }).eq("status", "new"),
+        supabase.from("reviews").select("id", { count: "exact", head: true }),
+        supabase.from("waitlist").select("id", { count: "exact", head: true }).eq("status", "waiting"),
+        supabase.from("returns_tbl").select("id", { count: "exact", head: true }),
+      ]);
+      if (alive) setCounts({ orders: o.count ?? 0, reviews: r.count ?? 0, waitlist: w.count ?? 0, returns: ret.count ?? 0 });
+    })();
+    return () => { alive = false; };
+  }, []);
   return (
     <div className="space-y-5 pb-4">
       <h1 className="text-2xl font-semibold text-white">Лера ›</h1>
       <div className="grid grid-cols-2 gap-3">
-        <div className="bg-[#1C1C1E] rounded-2xl p-4">
-          <p className="text-2xl font-semibold text-white">5,0 <span className="text-yellow-400 text-base">★★★★★</span></p>
-          <p className="text-xs text-[#8E8E93] mt-2">19 отзывов</p>
-        </div>
-        <div className="bg-[#1C1C1E] rounded-2xl p-4">
-          <p className="text-2xl font-semibold text-white">71%</p>
-          <div className="h-2 bg-[#2C2C2E] rounded-full mt-2 overflow-hidden"><div className="h-full bg-[#00D26A] rounded-full" style={{ width: "71%" }} /></div>
-          <p className="text-xs text-[#8E8E93] mt-2">Уровень сервиса</p>
-        </div>
+        <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Новые заказы</p><p className="text-2xl font-semibold mt-1 text-white">{counts.orders}</p></div>
+        <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Отзывы в базе</p><p className="text-2xl font-semibold mt-1 text-white">{counts.reviews}</p></div>
+        <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Лист ожидания</p><p className="text-2xl font-semibold mt-1 text-white">{counts.waitlist}</p></div>
+        <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Возвраты</p><p className="text-2xl font-semibold mt-1 text-white">{counts.returns}</p></div>
       </div>
-      <div className="bg-[#1C1C1E] rounded-2xl p-4">
-        <p className="text-xs text-[#8E8E93]">Кошелёк</p>
-        <p className="text-2xl font-semibold text-white mt-1">67 ₽</p>
-        <p className="text-xs text-[#8E8E93]">0 бонусов</p>
-      </div>
+      <p className="text-xs text-[#8E8E93] px-1">Рейтинг и кошелёк Авито через API недоступны — проверяйте их в кабинете Авито. Выше — реальные счётчики из базы помощника.</p>
       {menuGroups.map((group) => (
         <div key={group.title}>
           <p className="text-[10px] uppercase tracking-[.16em] text-[#8E8E93] mb-2 px-1">{group.title}</p>
@@ -253,7 +264,7 @@ function App() {
     { id: "home", icon: Home, label: "Главная" },
     { id: "chats", icon: MessageCircle, label: "Чаты" },
     { id: "stock", icon: PackageOpen, label: "Склад" },
-    { id: "listings", icon: PlusSquare, label: "Объявления" },
+    { id: "ai", icon: Sparkles, label: "ИИ" },
     { id: "profile", icon: User, label: "Меню" },
   ];
 
@@ -269,7 +280,7 @@ function App() {
             : tab === "home" ? <HomeScreen onOpenChats={() => setTab("chats")} onOpen={openMenu} />
             : tab === "chats" ? <ChatView />
             : tab === "stock" ? <StockView />
-            : tab === "listings" ? <ListingsView />
+            : tab === "ai" ? <AiHubView onOpenMenu={openMenu} />
             : <ProfileScreen onOpen={openMenu} />}
         </main>
         {menuItem && (

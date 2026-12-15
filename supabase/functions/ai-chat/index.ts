@@ -4,6 +4,9 @@ import { callLlmChain, DEFAULT_BASE_URL, DEFAULT_MODEL } from "../_shared/keys.t
 
 /*
  * ai-chat — приём сообщений покупателя, ответ ИИ, лиды и эскалации.
+ * Режим hub (body.hub = true) — вопросы продавца во вкладке «ИИ» (чат с Z.ai):
+ * тот же chatId/messages (история сохраняется), но без лидов, эскалаций и
+ * изменений needs_attention (системный чат не должен зажигать бейдж «Чатов»).
  *
  * СЕКРЕТЫ (задаются в Supabase Dashboard → Edge Functions → Secrets):
  *   APP_SHARED_SECRET — общий секрет приложения (проверяется заголовок X-App-Secret)
@@ -53,6 +56,8 @@ Deno.serve(async (req: Request) => {
     const body = await req.json().catch(() => null);
     const chatId = body?.chatId;
     const message = body?.message;
+    // hub: true — вопрос продавца во вкладке «ИИ», а не сообщение покупателя
+    const hub = body?.hub === true;
     if (!chatId || typeof message !== "string" || !message.trim()) {
       return jsonResponse({ error: "Нужны chatId и message" }, 400);
     }
@@ -86,7 +91,7 @@ Deno.serve(async (req: Request) => {
     const fallbackModel = sanitizeModel(settings?.ai_model?.trim() || "") || DEFAULT_MODEL;
 
     let productBlock = "";
-    if (chat.product_id) {
+    if (!hub && chat.product_id) {
       const { data: product } = await supabase
         .from("products").select("name, description, base_price").eq("id", chat.product_id).maybeSingle();
       if (product) {
@@ -103,26 +108,36 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    const { data: knowledge } = await supabase
-      .from("knowledge_items")
-      .select("question, answer")
-      .or(`product_id.is.null${chat.product_id ? `,product_id.eq.${chat.product_id}` : ""}`);
     let knowledgeBlock = "";
-    for (const k of knowledge ?? []) {
-      knowledgeBlock += `Вопрос: ${k.question}\nОтвет: ${k.answer}\n`;
+    if (!hub) {
+      const { data: knowledge } = await supabase
+        .from("knowledge_items")
+        .select("question, answer")
+        .or(`product_id.is.null${chat.product_id ? `,product_id.eq.${chat.product_id}` : ""}`);
+      for (const k of knowledge ?? []) {
+        knowledgeBlock += `Вопрос: ${k.question}\nОтвет: ${k.answer}\n`;
+      }
     }
 
     const { data: history } = await supabase
       .from("messages").select("role, text").eq("chat_id", chatId)
       .order("created_at", { ascending: true }).limit(50);
 
-    const system = [
-      settings?.system_prompt || undefined,
-      productBlock && `Данные о товаре:\n${productBlock}`,
-      knowledgeBlock && `База знаний:\n${knowledgeBlock}`,
-      `Покупатель: ${chat.buyer_name}.`,
-      "Правило: когда покупатель подтвердил желание купить, вежливо попроси его назвать удобный способ связи (телефон или переписка здесь), поблагодари и сообщи, что заявка передана продавцу. Не выдумывай характеристики, которых нет в данных.",
-    ].filter(Boolean).join("\n\n");
+    const system = hub
+      ? [
+          "Ты — Z.ai, встроенный ИИ-ассистент продавца на Авито (вкладка «ИИ» приложения).",
+          "Помогаешь продавцу: улучшаешь описания и заголовки, советуешь, как быстрее продать, делаешь аудит аккаунта по переданным метрикам, подбираешь стратегию продвижения, разбираешь воронку объявлений (показы → контакты).",
+          "Отвечай на русском. Структурируй ответ: короткий вывод, разделы с подзаголовками, таблицы текстом (колонки через « | ») там, где это уместно.",
+          "Опирайся только на данные, которые продавец передал в сообщении или которые видны в истории разговора. Если данных не хватает — честно попроси их, не выдумывай цифры.",
+          settings?.system_prompt ? `Предпочитаемый стиль общения продавца: ${settings.system_prompt}` : "",
+        ].filter(Boolean).join("\n")
+      : [
+          settings?.system_prompt || undefined,
+          productBlock && `Данные о товаре:\n${productBlock}`,
+          knowledgeBlock && `База знаний:\n${knowledgeBlock}`,
+          `Покупатель: ${chat.buyer_name}.`,
+          "Правило: когда покупатель подтвердил желание купить, вежливо попроси его назвать удобный способ связи (телефон или переписка здесь), поблагодари и сообщи, что заявка передана продавцу. Не выдумывай характеристики, которых нет в данных.",
+        ].filter(Boolean).join("\n\n");
 
     const llmMessages: Msg[] = [
       { role: "system", content: system },
@@ -143,42 +158,48 @@ Deno.serve(async (req: Request) => {
       .from("messages").insert({ chat_id: chatId, role: "assistant", text: reply }).select().maybeSingle();
     if (saveErr) throw new Error(saveErr.message);
 
-    const escalWords = ["брак", "жалоба", "возврат", "скидк", "дешевле", "торг"];
-    const lowerMsg = message.toLowerCase();
-    const escalated = escalWords.some((w) => lowerMsg.includes(w));
-    const confidence = escalated ? 0.4 : 0.9;
+    // Лиды, эскалации и needs_attention — только для диалогов с покупателями.
+    // В режиме hub (чат продавца с Z.ai) их не создаём: системный чат не должен
+    // зажигать бейдж «Чатов» или попадать в заявки.
+    let leadCreated = false;
+    let confidence: number | null = null;
+    if (!hub) {
+      const escalWords = ["брак", "жалоба", "возврат", "скидк", "дешевле", "торг"];
+      const lowerMsg = message.toLowerCase();
+      const escalated = escalWords.some((w) => lowerMsg.includes(w));
+      confidence = escalated ? 0.4 : 0.9;
 
-    if (escalated) {
-      await supabase.from("messages").update({ confidence }).eq("id", saved?.id);
-      await supabase.from("chats").update({ needs_attention: true }).eq("id", chatId);
-    } else {
-      // Ответ отправлен — диалог больше не «требует ответа»:
-      // бейдж непрочитанных в нижней навигации погаснет сам.
-      await supabase.from("chats").update({ needs_attention: false }).eq("id", chatId);
+      if (escalated) {
+        await supabase.from("messages").update({ confidence }).eq("id", saved?.id);
+        await supabase.from("chats").update({ needs_attention: true }).eq("id", chatId);
+      } else {
+        // Ответ отправлен — диалог больше не «требует ответа»:
+        // бейдж непрочитанных в нижней навигации погаснет сам.
+        await supabase.from("chats").update({ needs_attention: false }).eq("id", chatId);
+      }
+
+      // Simple lead heuristic: buyer expressed buying intent on a recent message
+      const lower = message.toLowerCase();
+      const intentWords = ["куплю", "беру", "хочу купить", "оформ", "заказ", "хочу заказать", "согласна", "согласен", "давайте", "беру все", "оплач", "адрес", "телефон", "свяжитесь", "перезвон"];
+      const isIntent = intentWords.some((w) => lower.includes(w));
+      if (isIntent && chat.status === "active") {
+        const { data: existingLead } = await supabase
+          .from("leads").select("id").eq("chat_id", chatId).maybeSingle();
+        if (!existingLead) {
+          await supabase.from("leads").insert({
+            chat_id: chatId,
+            product_id: chat.product_id,
+            buyer_name: chat.buyer_name,
+            summary: `Запрос покупателя: «${message.trim()}». Ответ помощника: «${reply}»`,
+            variant_info: "",
+          });
+          await supabase.from("chats").update({ status: "lead" }).eq("id", chatId);
+          leadCreated = true;
+        }
+      }
     }
 
     await supabase.from("chats").update({ updated_at: new Date().toISOString() }).eq("id", chatId);
-
-    // Simple lead heuristic: buyer expressed buying intent on a recent message
-    const lower = message.toLowerCase();
-    const intentWords = ["куплю", "беру", "хочу купить", "оформ", "заказ", "хочу заказать", "согласна", "согласен", "давайте", "беру все", "оплач", "адрес", "телефон", "свяжитесь", "перезвон"];
-    const isIntent = intentWords.some((w) => lower.includes(w));
-    let leadCreated = false;
-    if (isIntent && chat.status === "active") {
-      const { data: existingLead } = await supabase
-        .from("leads").select("id").eq("chat_id", chatId).maybeSingle();
-      if (!existingLead) {
-        await supabase.from("leads").insert({
-          chat_id: chatId,
-          product_id: chat.product_id,
-          buyer_name: chat.buyer_name,
-          summary: `Запрос покупателя: «${message.trim()}». Ответ помощника: «${reply}»`,
-          variant_info: "",
-        });
-        await supabase.from("chats").update({ status: "lead" }).eq("id", chatId);
-        leadCreated = true;
-      }
-    }
 
     return jsonResponse({ reply, messageId: saved?.id, leadCreated, confidence });
   } catch (err) {

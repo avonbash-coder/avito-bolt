@@ -13,7 +13,9 @@
  *      автоповторы: 2 попытка через 2 секунды, 3 попытка ещё через 5 секунд
  *      (по умолчанию attempts = 3). Код 1113 НЕ повторяется — причина
  *      в настройках (ключ/эндпоинт/баланс), повтор ничего не изменит.
- *   5. Нигде не логирует и не возвращает AI_API_KEY и APP_SHARED_SECRET.
+ *   5. Для Z.ai автоматически добавляет thinking.type="disabled", если функция
+ *      не задала его сама (см. callLlm).
+ *   6. Нигде не логирует и не возвращает AI_API_KEY и APP_SHARED_SECRET.
  *
  * Официальная таблица кодов Z.ai: https://docs.z.ai/api-reference/api-code
  */
@@ -155,6 +157,17 @@ export async function callLlm(opts: CallLlmOptions): Promise<CallLlmResult> {
   const attempts = Math.max(1, opts.attempts ?? 3);
   const timeoutMs = opts.timeoutMs ?? 30_000;
 
+  // GLM-4.5+ (в том числе бесплатные flash-модели) по умолчанию «думает» перед
+  // ответом: размышления съедают лимит max_tokens, и content приходит ПУСТЫМ
+  // при HTTP 200 — выглядит как «ИИ не отвечает», хотя ключ рабочий.
+  // Рабочий прототип avito-v2 всегда отправлял thinking.type=disabled —
+  // повторяем его поведение для всех запросов к Z.ai (функция может
+  // переопределить, задав payload.thinking самостоятельно).
+  const body: Record<string, unknown> = { ...opts.payload, model };
+  if (/z\.ai/i.test(opts.baseUrl) && body.thinking === undefined) {
+    body.thinking = { type: "disabled" };
+  }
+
   let lastError: LlmError | null = null;
 
   for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -168,7 +181,7 @@ export async function callLlm(opts: CallLlmOptions): Promise<CallLlmResult> {
           // без User-Agent часть инфраструктуры Z.ai отвечает 1305 на «анонимные» клиенты
           "User-Agent": "avito-bolt/1.0 (supabase-edge-function)",
         },
-        body: JSON.stringify({ ...opts.payload, model }),
+        body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (e) {

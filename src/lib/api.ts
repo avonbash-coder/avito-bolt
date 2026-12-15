@@ -48,6 +48,8 @@ async function callFn<T>(name: string, body: unknown): Promise<T> {
 }
 
 export function sendChatMessage(chatId: string, message: string) { return callFn<{ reply: string; messageId: string; leadCreated: boolean }>("ai-chat", { chatId, message }); }
+/** Вопрос продавца во вкладке «ИИ» (чат с Z.ai): тот же ai-chat в режиме hub — без лидов и эскалаций. */
+export function sendHubMessage(chatId: string, message: string) { return callFn<{ reply: string; messageId: string }>("ai-chat", { chatId, message, hub: true }); }
 export function askAnalytics(question: string) { return callFn<{ answer: string }>("ai-analytics", { question, mode: "analytics" }); }
 export function generateListing(productId: string, variantIds?: string[]) { return callFn<{ title: string; body: string }>("generate-listing", { productId, variantIds }); }
 export function syncAvito(chatId?: string) { return callFn<{ importedChats: number; importedMessages: number }>("avito-sync", { chatId }); }

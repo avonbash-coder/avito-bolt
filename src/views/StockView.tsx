@@ -3,12 +3,14 @@ import { Boxes, ClipboardCheck, Plus, ShoppingCart } from "lucide-react";
 import { supabase, type Product, type ProductVariant, type StockMovement } from "@/lib/db";
 import { Button, Card, EmptyState, Loading, PageHeader } from "@/components/ui";
 
-// Плашки размеров для быстрого заказа: размер (цена ₽).
+// Плашки размеров для быстрого заказа: буква размера + значение размера.
+// 90/100/110 — это размер/рост, а НЕ цена: знака ₽ на плашках нет.
+// Цена товара выводится отдельно — в таблице вариантов выше (колонка «Цена»).
 // Неактивная плашка — #2C2C2E, выбранная — с фиолетовой рамкой #A855F7.
-const SIZE_TILES: { size: string; price: number }[] = [
-  { size: "S", price: 90 },
-  { size: "M", price: 100 },
-  { size: "L", price: 110 },
+const SIZE_TILES: { size: string; value: string }[] = [
+  { size: "S", value: "90" },
+  { size: "M", value: "100" },
+  { size: "L", value: "110" },
 ];
 
 function StockView() {
@@ -37,7 +39,7 @@ function StockView() {
       {loading ? <Loading /> : variants.length ? <Card className="overflow-x-auto p-0"><table className="w-full text-sm"><thead><tr className="text-left text-xs uppercase tracking-wide text-[#8E8E93] border-b border-[#2C2C2E]"><th className="p-4">Товар</th><th className="p-4">Размер</th><th className="p-4">Цвет</th><th className="p-4">Остаток</th><th className="p-4">Цена</th></tr></thead><tbody>{variants.map((variant) => <tr key={variant.id} className="border-b border-[#2C2C2E]"><td className="p-4">{products.find((p) => p.id === variant.product_id)?.name ?? "—"}</td><td className="p-4">{variant.size || "—"}</td><td className="p-4">{variant.color || "—"}</td><td className={`p-4 font-semibold ${variant.quantity === 0 ? "text-[#FF3B30]" : "text-[#00D26A]"}`}>{variant.quantity} шт.</td><td className="p-4">{variant.price ?? "—"} ₽</td></tr>)}</tbody></table></Card> : <EmptyState icon={<Boxes className="w-10 h-10" />} text="Добавьте варианты размеров и расцветок в разделе «Работа с объявлениями»." />}
       <Card>
         <h3 className="font-medium">Быстрый заказ по размеру</h3>
-        <p className="text-xs text-[#8E8E93] mt-1">Выберите размер плашкой и добавьте в корзину кнопкой-счётчиком.</p>
+        <p className="text-xs text-[#8E8E93] mt-1">Буква — размер, цифра под ней — размер/рост (90/100/110), без цены. Цена — в таблице выше. Добавьте в корзину кнопкой-счётчиком.</p>
         <div className="mt-4 flex flex-wrap items-center gap-3">
           {SIZE_TILES.map((tile) => {
             const selected = selectedSize === tile.size;
@@ -50,7 +52,7 @@ function StockView() {
                 className={`w-16 h-16 rounded-xl flex flex-col items-center justify-center transition ${selected ? "bg-[#2C2C2E] border-2 border-[#A855F7] text-white" : "bg-[#2C2C2E] border-2 border-transparent text-[#8E8E93] hover:text-white"}`}
               >
                 <span className="text-base font-semibold leading-none">{tile.size}</span>
-                <span className="text-[11px] mt-1 leading-none">{tile.price} ₽</span>
+                <span className="text-[11px] mt-1 leading-none">{tile.value}</span>
               </button>
             );
           })}

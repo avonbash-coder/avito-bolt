@@ -2,13 +2,20 @@ import { createClient } from "@supabase/supabase-js";
 
 export const supabase = createClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_ANON_KEY);
 
+// Имя системного чата вкладки «ИИ» (чат продавца с Z.ai). ChatView фильтрует его
+// по этому имени, чтобы он не попадал в список диалогов с покупателями.
+export const HUB_CHAT_NAME = "Z.ai ассистент";
+
 // ВАЖНО: в типе Settings больше НЕТ секретных полей (ai_api_key,
 // avito_client_secret и т.д.) — ключи хранятся в Supabase Secrets
 // и в браузер не попадают. Таблица settings содержит только настройки.
 export type Settings = { id: number; ai_provider: string; ai_base_url: string; ai_model: string; system_prompt: string; reply_style: string; lead_notification_text: string; created_at: string };
 export type Product = { id: string; name: string; description: string; base_price: number; active: boolean; created_at: string };
 export type ProductVariant = { id: string; product_id: string; size: string; color: string; quantity: number; price: number | null; created_at: string };
-export type KnowledgeItem = { id: string; product_id: string | null; question: string; answer: string; created_at: string };
+// source: 'manual' — добавлено вручную в «Базе знаний», 'chat' — выучено из
+// диалогов через карточку «✨ Обучить Z.ai этому ответу?». Колонку добавляет
+// миграция 20261215130000_knowledge_source.sql; до её применения поле undefined.
+export type KnowledgeItem = { id: string; product_id: string | null; question: string; answer: string; source?: "manual" | "chat"; created_at: string };
 export type Chat = { id: string; product_id: string | null; buyer_name: string; status: "active" | "lead" | "closed"; avito_chat_id: string | null; needs_attention: boolean; created_at: string; updated_at: string };
 export type Message = { id: string; chat_id: string; role: "buyer" | "assistant" | "seller"; text: string; confidence: number | null; created_at: string };
 export type Lead = { id: string; chat_id: string | null; product_id: string | null; buyer_name: string; contact: string; summary: string; variant_info: string; status: "new" | "accepted" | "declined"; created_at: string };

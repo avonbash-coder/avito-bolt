@@ -108,17 +108,40 @@ function Logo({ className = "w-9 h-9" }: { className?: string }) {
 function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: (id: string) => void }) {
   const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
   const [updatedAt, setUpdatedAt] = useState<string>("");
   const [orders, setOrders] = useState(0);
   const [unread, setUnread] = useState(0);
 
   async function refresh() {
     setLoading(true);
+    setError("");
     try {
       const { supabase } = await import("@/lib/db");
       const { avitoApi } = await import("@/lib/api");
-      const result = await avitoApi<Record<string, unknown>[] >("items");
-      const data = Array.isArray(result.data) ? result.data : [];
+      // itemsWithStats: объявления + просмотры/контакты за 30 дней одним запросом.
+      // Старая версия функции на сервере (без itemsWithStats) — откат на items.
+      let result: { data?: unknown };
+      try {
+        result = await avitoApi<unknown>("itemsWithStats", {});
+      } catch (first) {
+        if (first instanceof Error && /Неизвестное действие/i.test(first.message)) {
+          result = await avitoApi<unknown>("items", {});
+        } else throw first;
+      }
+      // Ответ Авито приходит как массив ИЛИ объект { items } / { resources } —
+      // раньше главная страница понимала только массив и всегда показывала пусто.
+      const raw = result.data as
+        | { items?: Array<Record<string, unknown>>; resources?: Array<Record<string, unknown>> }
+        | Array<Record<string, unknown>>
+        | null;
+      const data: Array<Record<string, unknown>> = Array.isArray(raw)
+        ? raw
+        : Array.isArray(raw?.items)
+          ? raw.items
+          : Array.isArray(raw?.resources)
+            ? raw.resources
+            : [];
       setItems(data);
       setUpdatedAt(new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }));
       const [{ count: ordersCount }, { count: unreadCount }] = await Promise.all([
@@ -127,8 +150,10 @@ function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: 
       ]);
       setOrders(ordersCount ?? 0);
       setUnread(unreadCount ?? 0);
-    } catch {
-      // пусто — показываем прочерки
+    } catch (e) {
+      // Ошибку показываем честно: сразу видно, что чинить (раньше — молчаливые прочерки).
+      const err = e as { message?: string; hint?: string };
+      setError(`${err?.message || "Не удалось обновить данные"}${err?.hint ? ` ${err.hint}` : ""}`);
     } finally {
       setLoading(false);
     }
@@ -163,6 +188,7 @@ function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: 
       <button onClick={refresh} disabled={loading} className="w-full py-3 rounded-full bg-[#A855F7] text-white text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-50">
         {loading ? <Sparkles className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />} Обновить данные
       </button>
+      {error && <p className="text-sm text-[#FF6B5E] bg-[#3A1C1C] rounded-lg p-3">{error}</p>}
       <button onClick={onOpenChats} className="w-full py-3 rounded-full bg-[#2C2C2E] text-white text-sm font-medium flex items-center justify-center gap-2">
         <MessageCircle className="w-4 h-4" /> Открыть чаты
       </button>

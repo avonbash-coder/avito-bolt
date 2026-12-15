@@ -1,6 +1,6 @@
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
-import { callLlm, LlmError } from "../_shared/llm.ts";
-import { AI_KEYS_LIMIT, classifyFailure } from "../_shared/keys.ts";
+import { callLlm, LlmError, type CallLlmResult } from "../_shared/llm.ts";
+import { AI_KEYS_LIMIT, classifyFailure, DEFAULT_MODEL, fallbackModelsFor, shouldTryNextModel } from "../_shared/keys.ts";
 
 /*
  * ai-keys-api — единственное «окошко» к таблице ai_keys (до 10 ключей ИИ).
@@ -14,8 +14,11 @@ import { AI_KEYS_LIMIT, classifyFailure } from "../_shared/keys.ts";
  *                        api_key меняется ТОЛЬКО если передан непустой
  *   action: "activate" → сделать ключ активным (остальные гасятся)
  *   action: "delete"   → удалить ключ
- *   action: "check"    → проверочный ping этим ключом; обновляет
- *                        last_status / last_error / last_checked_at
+ *   action: "check"    → проверочный ping этим ключом; если выбранная модель
+ *                        отказала по «временной» причине (перегружена 1305,
+ *                        нет баланса 1113), тот же ключ пробуют на запасных
+ *                        бесплатных моделях Z.ai — чтобы честно показать,
+ *                        что ключ рабочий; обновляет last_status / last_error
  *
  * СЕКРЕТЫ: APP_SHARED_SECRET, SITE_ORIGIN (необязательно).
  * api_key НИКОГДА не возвращается, не логируется и не попадает в ошибки.
@@ -72,7 +75,7 @@ function validateKeyFields(body: RowIn, { requireApiKey }: { requireApiKey: bool
   if (!provider) return { error: "Выберите провайдера." };
   if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) return { error: "Base URL должен начинаться с http:// или https:// (например, https://api.z.ai/api/paas/v4)." };
   if (baseUrl.length > 200) return { error: "Base URL слишком длинный." };
-  if (!model) return { error: "Укажите модель (например, glm-4.7-flash)." };
+  if (!model) return { error: "Укажите модель (например, glm-4.5-flash)." };
   if (model.length > 100) return { error: "Название модели слишком длинное." };
 
   let priority = 100;
@@ -208,18 +211,38 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ ok: false, status: "error", hint });
       }
       const baseUrl = (row.base_url ?? "").trim().replace(/\/+$/, "") || "https://api.z.ai/api/paas/v4";
-      const model = (row.model ?? "").trim() || "glm-4.7-flash";
+      const model = (row.model ?? "").trim() || DEFAULT_MODEL;
+      // Проверяем саму модель ключа, а при «временной» ошибке (перегружена 1305,
+      // нет баланса 1113) — запасные бесплатные модели Z.ai: так видно, что ключ
+      // рабочий, даже когда его основная модель временно не отвечает.
+      const modelsToTry = [model, ...fallbackModelsFor(baseUrl, model)];
+      let firstError: LlmError | null = null;
+      let lastModelTried = model;
       try {
-        const res = await callLlm({
-          baseUrl,
-          apiKey,
-          model,
-          payload: { max_tokens: 8, messages: [{ role: "user", content: "ping" }] },
-          attempts: 2,
-          timeoutMs: 30_000,
-        });
-        await supabase.from("ai_keys").update({ last_status: "ok", last_error: null, last_checked_at: new Date().toISOString() }).eq("id", id);
-        return jsonResponse({ ok: true, status: "ok", model: res.model, endpoint: res.endpoint });
+        let ok: CallLlmResult | null = null;
+        for (const m of modelsToTry) {
+          lastModelTried = m;
+          try {
+            ok = await callLlm({
+              baseUrl,
+              apiKey,
+              model: m,
+              payload: { max_tokens: 8, messages: [{ role: "user", content: "ping" }] },
+              attempts: 2,
+              timeoutMs: 30_000,
+            });
+            break; // модель ответила — ключ рабочий
+          } catch (e) {
+            const err = e instanceof LlmError ? e : new LlmError(String(e), { httpStatus: 0 });
+            if (!firstError) firstError = err;
+            if (!shouldTryNextModel(err)) break; // модель ни при чём — дальше не пробуем
+          }
+        }
+        if (ok) {
+          await supabase.from("ai_keys").update({ last_status: "ok", last_error: null, last_checked_at: new Date().toISOString() }).eq("id", id);
+          return jsonResponse({ ok: true, status: "ok", model: ok.model, requestedModel: model, endpoint: ok.endpoint });
+        }
+        throw firstError ?? new LlmError("Проверка не удалась", { httpStatus: 0 });
       } catch (e) {
         const err = e instanceof LlmError ? e : new LlmError(String(e), { httpStatus: 0 });
         const status = classifyFailure(err);
@@ -232,7 +255,8 @@ Deno.serve(async (req: Request) => {
           providerCode: err.details.providerCode,
           providerMessage: err.details.providerMessage,
           hint: err.details.hint,
-          model,
+          model: lastModelTried,
+          requestedModel: model,
           endpoint: `${baseUrl}/chat/completions`,
         });
       }

@@ -158,7 +158,7 @@ function AiHubView({ onOpenMenu }: { onOpenMenu: (id: string) => void }) {
         </div>
         <div>
           <h1 className="text-2xl font-semibold text-white">ИИ-центр</h1>
-          <p className="text-xs text-[#8E8E93]">Z.ai: чат, знания, инструменты, аналитика</p>
+          <p className="text-xs text-[#8E8E93]">ИИ: чат, знания, инструменты, аналитика</p>
         </div>
       </div>
 
@@ -178,11 +178,12 @@ function AiHubView({ onOpenMenu }: { onOpenMenu: (id: string) => void }) {
             {messages.length === 0 && !sending && (
               <div className="bg-[#1C1C1E] rounded-2xl p-6 text-center">
                 <Bot className="w-10 h-10 mx-auto text-[#A855F7]" />
-                <p className="text-sm text-white mt-3 font-medium">Z.ai — ваш ИИ-ассистент</p>
+                <p className="text-sm text-white mt-3 font-medium">ИИ — ваш ассистент по Авито</p>
                 <p className="text-xs text-[#8E8E93] mt-2">
                   Улучшение описаний, стратегия продаж, аудит аккаунта, разбор воронки.
                   История сохраняется в базе — можно вернуться и продолжить.
                 </p>
+                <p className="text-[11px] text-[#48484A] mt-3">ИИ может ошибаться. Проверяйте важную информацию.</p>
               </div>
             )}
             {messages.map((message) => {
@@ -211,7 +212,7 @@ function AiHubView({ onOpenMenu }: { onOpenMenu: (id: string) => void }) {
                 </div>
               );
             })}
-            {sending && <div className="flex items-center gap-2 text-[#8E8E93] text-sm px-1"><Loader2 className="w-4 h-4 animate-spin" /> Z.ai думает…</div>}
+            {sending && <div className="flex items-center gap-2 text-[#8E8E93] text-sm px-1"><Loader2 className="w-4 h-4 animate-spin" /> ИИ думает…</div>}
             <div ref={bottomRef} />
           </div>
 
@@ -268,8 +269,8 @@ function AiHubView({ onOpenMenu }: { onOpenMenu: (id: string) => void }) {
               <h3 className="font-medium text-white">Воронка объявлений</h3>
             </div>
             <p className="text-sm text-[#8E8E93]">
-              Передайте реальные показатели объявлений из Авито API (просмотры, контакты, избранное) в чат Z.ai —
-              ИИ разберёт узкие места воронки и даст рекомендации.
+              Передайте реальные показатели объявлений из Авито API (просмотры, контакты, избранное) в чат с ИИ —
+              ассистент разберёт узкие места воронки и даст рекомендации.
             </p>
             <Button variant="primary" onClick={() => void sendListingsToChat()} disabled={metricsLoading || !chatId}>
               {metricsLoading ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <Sparkles className="w-4 h-4 inline mr-2" />}
@@ -301,7 +302,7 @@ function AiHubView({ onOpenMenu }: { onOpenMenu: (id: string) => void }) {
             <div>
               <p className="font-medium text-white">Обучение на ваших ответах</p>
               <p className="text-sm text-[#8E8E93] mt-1">
-                После ручного ответа покупателю в «Чатах» появляется карточка «✨ Обучить Z.ai этому ответу?» —
+                После ручного ответа покупателю в «Чатах» появляется карточка «✨ Обучить ИИ этому ответу?» —
                 сохранённые пары попадают в «Выученные ответы из чатов» и используются автоматически.
               </p>
             </div>

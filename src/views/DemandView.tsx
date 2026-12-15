@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { BarChart3, Copy, Download, Loader2, Search, Sparkles, Trash2, Upload } from "lucide-react";
-import { askAnalytics, ApiError } from "@/lib/api";
-import { supabase } from "@/lib/db";
+import { BarChart3, Copy, Download, Globe, Loader2, Search, Sparkles, Trash2, Upload } from "lucide-react";
+import { askAnalytics, avitoApi, ApiError } from "@/lib/api";
+import { supabase, type DemandHistoryRow } from "@/lib/db";
 import { Button, Card, EmptyState, Loading, PageHeader, StatTile } from "@/components/ui";
 
 type DemandEntry = { query: string; count: number };
@@ -62,11 +62,37 @@ function DemandView() {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [answer, setAnswer] = useState("");
   const [parsing, setParsing] = useState(false);
+  const [apiLoading, setApiLoading] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
-  useEffect(() => { setHistory(loadLocalHistory()); }, []);
+  // История: сначала пробуем таблицу demand_history (если SQL применён —
+  // доступна с любого устройства), локальные записи без dbId добавляем.
+  // Если таблицы нет/RLS закрыт — честный резерв: только localStorage.
+  useEffect(() => {
+    (async () => {
+      const local = loadLocalHistory();
+      try {
+        const { data, error: dbError } = await supabase
+          .from("demand_history").select("*").order("created_at", { ascending: false }).limit(20);
+        if (dbError) throw dbError;
+        localStorage.setItem(LS_TABLE_OK, "true");
+        const dbEntries: HistoryEntry[] = ((data ?? []) as DemandHistoryRow[]).map((row) => ({
+          date: row.created_at,
+          entries: Array.isArray(row.entries) ? row.entries : [],
+          raw: row.raw_text,
+          dbId: row.id,
+        }));
+        const dbDates = new Set(dbEntries.map((e) => e.date));
+        const localOnly = local.filter((e) => !e.dbId && !dbDates.has(e.date));
+        setHistory([...dbEntries, ...localOnly].slice(0, 20));
+      } catch {
+        localStorage.setItem(LS_TABLE_OK, "false");
+        setHistory(local);
+      }
+    })();
+  }, []);
 
   function analyze(value = raw) {
     setParsing(true); setError(""); setNotice("");
@@ -120,6 +146,33 @@ function DemandView() {
     setNotice(`Загружен импорт от ${new Date(entry.date).toLocaleString("ru-RU")}.`);
   }
 
+  /**
+   * Попытка загрузить поисковые запросы из официального API Авито — ключами
+   * ВТОРОГО кабинета (AVITO2_*, запрос уходит с second: true). Метод закрыт
+   * для большинства кабинетов: тогда честно просим ручной импорт — никаких
+   * выдуманных цифр.
+   */
+  async function loadFromApi() {
+    setApiLoading(true); setError(""); setNotice("");
+    try {
+      const result = await avitoApi<unknown>("searchQueries", { second: true });
+      const text = JSON.stringify(result.data ?? result ?? null);
+      const parsed = parseDemand(text);
+      if (!parsed.length) {
+        setError("Официальный API Авито не вернул данные о поисковых запросах для второго кабинета. Используйте ручной импорт ниже — вставьте данные из «Аналитики запросов» в кабинете Авито.");
+        return;
+      }
+      setRaw(text);
+      analyze(text);
+      setNotice(`Загружено из API Авито (второй кабинет): ${parsed.length} запросов. Нажмите «Сохранить в историю», чтобы сохранить.`);
+    } catch (e) {
+      const msg = e instanceof ApiError && e.hint ? `${e.message} ${e.hint}` : e instanceof Error ? e.message : "Ошибка запроса к API Авито";
+      setError(`API Авито: ${msg}. Официальный метод аналитики спроса недоступен — используйте ручной импорт ниже.`);
+    } finally {
+      setApiLoading(false);
+    }
+  }
+
   /** ИИ-вывод: ai-analytics получает распознанные данные и анализирует их. */
   async function aiSummary() {
     if (!entries.length) { setError("Сначала вставьте и распознайте данные."); return; }
@@ -151,6 +204,19 @@ function DemandView() {
         subtitle="Официального API аналитики спроса у Авито нет, поэтому данные импортируются вручную: вставьте поисковые запросы (JSON или строки «запрос; количество»), получите график, историю и вывод ИИ."
       />
 
+      <Card className="flex gap-3">
+        <Globe className="w-5 h-5 text-[#A855F7] shrink-0" />
+        <div>
+          <p className="font-medium text-white">Второй кабинет Авито — только для этого раздела</p>
+          <p className="text-sm text-[#8E8E93] mt-1">
+            Ключи AVITO2_CLIENT_ID / AVITO2_CLIENT_SECRET / AVITO2_USER_ID зарезервированы под анализ
+            спроса: кнопка «Загрузить из API» пробует получить поисковые запросы именно с них
+            (проверить ключи можно в «Настройках»). Объявления и чаты работают от основного кабинета.
+            Если Авито не отдаёт данные (метод закрыт) — используйте ручной импорт ниже.
+          </p>
+        </div>
+      </Card>
+
       <Card className="space-y-3">
         <label className="block">
           <span className="label">Вставьте данные поисковых запросов</span>
@@ -162,6 +228,9 @@ function DemandView() {
           />
         </label>
         <div className="flex flex-wrap gap-2">
+          <Button variant="secondary" onClick={loadFromApi} disabled={apiLoading}>
+            {apiLoading ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <Globe className="w-4 h-4 inline mr-2" />}Загрузить из API (2-й кабинет)
+          </Button>
           <Button variant="primary" onClick={() => analyze()} disabled={parsing || !raw.trim()}>
             {parsing ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <Search className="w-4 h-4 inline mr-2" />}Распознать данные
           </Button>
@@ -174,7 +243,7 @@ function DemandView() {
             </>
           )}
         </div>
-        <p className="text-xs text-[#8E8E93]">ИИ-вывод уходит в Edge-функцию ai-analytics только с заголовком X-App-Secret — без ключей в браузере.</p>
+        <p className="text-xs text-[#8E8E93]">Запрос идёт через Edge-функцию avito-api только с заголовком X-App-Secret — ключи кабинетов не покидают сервер. Ручные данные разбираются в браузере и уходят в ИИ-вывод через Edge-функцию ai-analytics.</p>
       </Card>
 
       {notice && <p className="rounded-xl bg-[#0F2B1D] border border-[#1E4D35] text-[#00D26A] text-sm p-3">{notice}</p>}
@@ -221,7 +290,9 @@ function DemandView() {
       <Card>
         <h3 className="font-medium text-white">История импортов</h3>
         <p className="text-xs text-[#8E8E93] mt-1">
-          Хранится в браузере; если выполнен SQL с таблицей demand_history — ещё и в базе (тогда доступна с любого устройства).
+          Основное хранилище — таблица demand_history в Supabase (если применён SQL из миграции —
+          история доступна с любого устройства); дубликат — в браузере. Если таблицы нет, работает
+          локальная копия.
         </p>
         {history.length ? (
           <div className="mt-3 space-y-2">

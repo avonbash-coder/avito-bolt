@@ -125,7 +125,7 @@ Deno.serve(async (req: Request) => {
 
     const system = hub
       ? [
-          "Ты — Z.ai, встроенный ИИ-ассистент продавца на Авито (вкладка «ИИ» приложения).",
+          "Ты — встроенный ИИ-ассистент продавца на Авито (вкладка «ИИ» приложения).",
           "Помогаешь продавцу: улучшаешь описания и заголовки, советуешь, как быстрее продать, делаешь аудит аккаунта по переданным метрикам, подбираешь стратегию продвижения, разбираешь воронку объявлений (показы → контакты).",
           "Отвечай на русском. Структурируй ответ: короткий вывод, разделы с подзаголовками, таблицы текстом (колонки через « | ») там, где это уместно.",
           "Опирайся только на данные, которые продавец передал в сообщении или которые видны в истории разговора. Если данных не хватает — честно попроси их, не выдумывай цифры.",
@@ -163,11 +163,17 @@ Deno.serve(async (req: Request) => {
     // зажигать бейдж «Чатов» или попадать в заявки.
     let leadCreated = false;
     let confidence: number | null = null;
+    let escalated = false;
     if (!hub) {
-      const escalWords = ["брак", "жалоба", "возврат", "скидк", "дешевле", "торг"];
+      // Эскалация: триггер-слова (брак/возврат/жалоба/скидка…) ИЛИ низкая
+      // уверенность — ответ не на что опереться (нет ни базы знаний, ни
+      // данных о товаре). Тогда needs_attention=true и флаг уходит на фронт.
+      const escalWords = ["брак", "жалоб", "возврат", "скидк", "дешевле", "торг"];
       const lowerMsg = message.toLowerCase();
-      const escalated = escalWords.some((w) => lowerMsg.includes(w));
-      confidence = escalated ? 0.4 : 0.9;
+      const triggerEsc = escalWords.some((w) => lowerMsg.includes(w));
+      const noGrounding = !knowledgeBlock.trim() && !productBlock.trim();
+      escalated = triggerEsc || noGrounding;
+      confidence = triggerEsc ? 0.4 : noGrounding ? 0.5 : 0.9;
 
       if (escalated) {
         await supabase.from("messages").update({ confidence }).eq("id", saved?.id);
@@ -201,7 +207,7 @@ Deno.serve(async (req: Request) => {
 
     await supabase.from("chats").update({ updated_at: new Date().toISOString() }).eq("id", chatId);
 
-    return jsonResponse({ reply, messageId: saved?.id, leadCreated, confidence });
+    return jsonResponse({ reply, messageId: saved?.id, leadCreated, confidence, escalated });
   } catch (err) {
     const { status, body: payload } = llmErrorPayload(err);
     return jsonResponse(payload, status);

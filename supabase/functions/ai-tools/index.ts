@@ -4,7 +4,10 @@ import { callLlmChain, DEFAULT_BASE_URL, DEFAULT_MODEL } from "../_shared/keys.t
 
 /*
  * ai-tools — сервисные ИИ-задачи (фото, тексты, заголовки, разбор объявления,
- * а также task=ping для проверки связи с ИИ из «Настроек»).
+ * а также task=ping для проверки связи с ИИ из «Настроек» и
+ * task=saveKnowledge — обучение ИИ из чата: сохраняет пару «вопрос покупателя —
+ * ответ продавца» в knowledge_items. Прямой записи из браузера нет: запрос идёт
+ * только сюда, с заголовком X-App-Secret; product_id берётся из чата на сервере.
  * СЕКРЕТЫ: APP_SHARED_SECRET, AI_API_KEY (резерв), SITE_ORIGIN (необязательно).
  * Ключи ИИ: сначала активный ключ из таблицы ai_keys (до 10 вариантов,
  * автопереключение при 1113/1302/1305/5xx), резерв — AI_API_KEY из Secrets
@@ -88,6 +91,44 @@ Deno.serve(async (req: Request) => {
         keyTitle: result.used.title,
         keySource: result.used.source,
       });
+    }
+
+    // Обучение ИИ из чата (карточка «✨ Обучить ИИ этому ответу?» в «Чатах»):
+    // сохраняем question (последний вопрос покупателя) + answer (ручной ответ
+    // продавца) в knowledge_items с source='chat'. Товар берём из чата на
+    // сервере — браузер product_id не передаёт и не может подменить.
+    if (task === "saveKnowledge") {
+      const question = String(body?.question ?? "").trim().slice(0, 2000);
+      const answer = String(body?.answer ?? "").trim().slice(0, 8000);
+      const chatId = body?.chatId ? String(body.chatId) : "";
+      if (!question || !answer) {
+        return jsonResponse({ error: "Для обучения нужны question (вопрос покупателя) и answer (ответ продавца)" }, 400);
+      }
+      let productId: string | null = null;
+      if (chatId) {
+        const { data: chat, error: chatError } = await supabase
+          .from("chats").select("id, product_id").eq("id", chatId).maybeSingle();
+        if (chatError || !chat) return jsonResponse({ error: "Чат не найден — обновите страницу и попробуйте ещё раз" }, 404);
+        productId = chat.product_id ?? null;
+      }
+      let inserted: { id: string } | null = null;
+      const { data, error } = await supabase
+        .from("knowledge_items")
+        .insert({ product_id: productId, question, answer, source: "chat" })
+        .select("id").maybeSingle();
+      if (error) {
+        // Колонки source ещё нет (миграция 20261215130000 не применена) —
+        // повторяем вставку без source, как раньше.
+        const { data: fallback, error: fallbackError } = await supabase
+          .from("knowledge_items")
+          .insert({ product_id: productId, question, answer })
+          .select("id").maybeSingle();
+        if (fallbackError) throw new Error(fallbackError.message);
+        inserted = fallback;
+      } else {
+        inserted = data;
+      }
+      return jsonResponse({ saved: true, id: inserted?.id ?? null, product_id: productId });
     }
 
     if (typeof task !== "string" || !prompts[task]) return jsonResponse({ error: "Неизвестная задача ИИ" }, 400);

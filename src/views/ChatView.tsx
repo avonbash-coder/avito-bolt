@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, ChevronLeft, Loader2, MoreVertical, Plus, RefreshCw, Search, Send, Sparkles, StickyNote, Trash2 } from "lucide-react";
 import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate } from "@/lib/db";
-import { loadChats, loadMessages, sendChatMessage, syncAvito } from "@/lib/api";
+import { loadChats, loadMessages, saveKnowledge, sendChatMessage, syncAvito } from "@/lib/api";
+import { playEscalationSound, playNotificationSound } from "@/lib/sound";
 import { Button } from "@/components/ui";
 
-const ESCALATION_WORDS = ["брак", "жалоба", "возврат", "скидк", "дешевле", "торг"];
+const ESCALATION_WORDS = ["брак", "жалоб", "возврат", "скидк", "дешевле", "торг"];
 
 // Системные чаты Авито не показываем: это внутренние чаты приложения,
 // а не диалоги с покупателями. Сюда же — чат вкладки «ИИ» (Z.ai ассистент):
@@ -13,22 +14,7 @@ const SYSTEM_CHAT_NAMES = ["авито", "поддержка авито", HUB_CH
 
 type LastInfo = { text: string; role: string; at: string };
 
-function playNotificationSound() {
-  try {
-    const ctx = new AudioContext();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.frequency.value = 880;
-    gain.gain.setValueAtTime(0.2, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.5);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.5);
-  } catch {
-    // звук не критичен
-  }
-}
+type SendMode = "seller" | "buyer";
 
 /** Время последнего сообщения: сегодня — часы:минуты, вчера — «Вчера», иначе дата. */
 function formatTime(iso: string | undefined): string {
@@ -56,6 +42,10 @@ function ChatView() {
   const [error, setError] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [teachPair, setTeachPair] = useState<{ question: string; answer: string } | null>(null);
+  const [teachSaving, setTeachSaving] = useState(false);
+  const [teachDone, setTeachDone] = useState("");
+  const [escalatedNow, setEscalatedNow] = useState(false);
+  const [mode, setMode] = useState<SendMode>("seller");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "unread">("all");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -107,6 +97,8 @@ function ChatView() {
     setTeachPair(null);
     setError("");
     setMenuOpen(false);
+    setTeachDone("");
+    setEscalatedNow(false);
   }
 
   function backToList() {
@@ -123,19 +115,39 @@ function ChatView() {
     }
   }
 
-  // Ручной ответ продавца (кнопка или Enter): после отправки показываем карточку
-  // «✨ Обучить Z.ai этому ответу?» с вопросом покупателя и этим ответом.
+  // Отправка зависит от выбранного режима:
+  //  - «Я отвечаю» — ручной ответ продавца: пишется как сообщение продавца
+  //    (role 'seller'), гасит needs_attention и показывает карточку
+  //    «✨ Обучить ИИ этому ответу?» с вопросом покупателя и этим ответом;
+  //  - «Покупатель (тест)» — сообщение от имени покупателя: отвечает ИИ
+  //    (Edge-функция ai-chat); при эскалации — звук и предупреждение.
   async function send() {
     if (!activeId || !input.trim() || sending) return;
     const text = input.trim();
     setInput("");
-    setTeachPair({ question: messages.filter((m) => m.role === "buyer").slice(-1)[0]?.text ?? "Вопрос покупателя", answer: text });
     setSending(true);
     setError("");
+    setTeachDone("");
     try {
-      await sendChatMessage(activeId, text);
-      setMessages(await loadMessages(activeId));
-      await refresh();
+      if (mode === "seller") {
+        const { error: insertError } = await supabase
+          .from("messages").insert({ chat_id: activeId, role: "seller", text });
+        if (insertError) throw insertError;
+        // Ручной ответ дан — диалог больше не «требует ответа».
+        await supabase.from("chats").update({ needs_attention: false }).eq("id", activeId);
+        const lastBuyer = messages.filter((m) => m.role === "buyer").slice(-1)[0]?.text ?? "";
+        setMessages(await loadMessages(activeId));
+        await refresh();
+        if (lastBuyer) setTeachPair({ question: lastBuyer, answer: text });
+      } else {
+        const result = await sendChatMessage(activeId, text);
+        if (result.escalated) {
+          setEscalatedNow(true);
+          playEscalationSound();
+        }
+        setMessages(await loadMessages(activeId));
+        await refresh();
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Ошибка отправки");
     } finally {
@@ -187,14 +199,22 @@ function ChatView() {
     void refresh();
   }
 
-  async function saveKnowledge() {
-    if (!teachPair || !activeId) return;
-    // source: "chat" — пара попадёт в блок «Выученные ответы из чатов»
-    // Базы знаний. Если миграция с колонкой source ещё не применена,
-    // повторяем вставку без source (как раньше).
-    const { error } = await supabase.from("knowledge_items").insert({ product_id: null, question: teachPair.question, answer: teachPair.answer, source: "chat" });
-    if (error) await supabase.from("knowledge_items").insert({ product_id: null, question: teachPair.question, answer: teachPair.answer });
-    setTeachPair(null);
+  // Сохранение пары «вопрос — ответ» в базу знаний: только через Edge-функцию
+  // ai-tools (task=saveKnowledge) с заголовком X-App-Secret — браузер в
+  // knowledge_items напрямую не пишет. Товар подставляется на сервере из чата.
+  async function saveLearned() {
+    if (!teachPair || !activeId || teachSaving) return;
+    setTeachSaving(true);
+    setError("");
+    try {
+      await saveKnowledge(activeId, teachPair.question, teachPair.answer);
+      setTeachPair(null);
+      setTeachDone("Сохранено в базу знаний — ИИ будет опираться на этот ответ в будущих диалогах.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось сохранить в базу знаний");
+    } finally {
+      setTeachSaving(false);
+    }
   }
 
   const current = chats.find((chat) => chat.id === activeId) ?? null;
@@ -212,7 +232,13 @@ function ChatView() {
     });
   }, [chats, filter, query, products, lastByChat]);
 
-  const escalated = messages.some((message) => message.role === "buyer" && ESCALATION_WORDS.some((word) => message.text.toLowerCase().includes(word)));
+  // Предупреждение «ИИ не уверен»: триггер-слова в сообщениях покупателя,
+  // низкая уверенность последнего ответа ИИ (ставит ai-chat) или свежая
+  // эскалация от последней отправки.
+  const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
+  const lowConfidence = lastAssistant?.confidence != null && Number(lastAssistant.confidence) < 0.7;
+  const buyerTrigger = messages.some((message) => message.role === "buyer" && ESCALATION_WORDS.some((word) => message.text.toLowerCase().includes(word)));
+  const escalated = buyerTrigger || lowConfidence || escalatedNow;
 
   // ============ Список диалогов ============
   if (!current) {
@@ -348,21 +374,26 @@ function ChatView() {
           <div className="bg-[#3A1C1C] rounded-2xl p-4 flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-[#FF6B5E] shrink-0" />
             <div>
-              <p className="text-sm text-white font-medium">Z.ai не уверен в ответе. Вопрос требует вашего участия.</p>
-              <p className="text-xs text-[#8E8E93] mt-1">Ответьте вручную — затем сохраните ответ в обучение.</p>
+              <p className="text-sm text-white font-medium">ИИ не уверен в ответе. Требуется ваше участие</p>
+              <p className="text-xs text-[#8E8E93] mt-1">Ответьте вручную в режиме «Я отвечаю» — затем сохраните ответ в обучение.</p>
             </div>
           </div>
         )}
         {teachPair && (
           <div className="bg-[#1C1C1E] rounded-2xl p-4 border border-[#A855F7]">
-            <p className="text-sm text-white flex items-center gap-2"><Sparkles className="w-4 h-4 text-[#A855F7]" />Обучить Z.ai этому ответу?</p>
+            <p className="text-sm text-white flex items-center gap-2"><Sparkles className="w-4 h-4 text-[#A855F7]" />Обучить ИИ этому ответу?</p>
             <p className="text-xs text-[#8E8E93] mt-2">Вопрос: «{teachPair.question}»</p>
             <p className="text-xs text-[#8E8E93]">Ответ: «{teachPair.answer}»</p>
             <div className="flex gap-2 mt-3">
-              <Button variant="primary" onClick={() => void saveKnowledge()}>Да, сохранить</Button>
-              <Button variant="secondary" onClick={() => setTeachPair(null)}>Пропустить</Button>
+              <Button variant="primary" onClick={() => void saveLearned()} disabled={teachSaving}>
+                {teachSaving ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : null}Да, сохранить
+              </Button>
+              <Button variant="secondary" onClick={() => setTeachPair(null)} disabled={teachSaving}>Пропустить</Button>
             </div>
           </div>
+        )}
+        {teachDone && (
+          <p className="rounded-xl bg-[#0F2B1D] border border-[#1E4D35] text-[#00D26A] p-3 text-sm">{teachDone}</p>
         )}
         {!messages.length && !teachPair && <p className="text-center text-sm text-[#8E8E93] pt-6">Сообщений пока нет</p>}
         <div ref={bottomRef} />
@@ -379,9 +410,23 @@ function ChatView() {
         </div>
       )}
 
+      {/* Режим ввода: ручной ответ продавца или тестовое сообщение покупателя */}
+      <div className="flex items-center gap-2 pt-2">
+        <button type="button" onClick={() => setMode("seller")}
+          className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "seller" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
+          Я отвечаю
+        </button>
+        <button type="button" onClick={() => setMode("buyer")}
+          className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "buyer" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
+          Покупатель (тест)
+        </button>
+        <span className="ml-auto text-[10px] text-[#48484A] hidden sm:block">
+          {mode === "seller" ? "Сообщение уйдёт от вашего имени" : "Сообщение от покупателя — ответит ИИ"}
+        </span>
+      </div>
       <div className="pt-2 flex items-center gap-2">
         <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void send(); }}
-          placeholder="Сообщение" className="field rounded-full bg-[#242426] border-none" />
+          placeholder={mode === "seller" ? "Ваш ответ покупателю…" : "Сообщение от покупателя (тест)…"} className="field rounded-full bg-[#242426] border-none" />
         <button onClick={() => void send()} disabled={sending || !input.trim()} title="Отправить" aria-label="Отправить"
           className="w-11 h-11 shrink-0 rounded-full bg-[#A855F7] text-white flex items-center justify-center disabled:opacity-40">
           {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { GraduationCap, Info, Loader2, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
 import { supabase, type KnowledgeItem } from "@/lib/db";
+import { Card } from "@/components/ui";
 
 type ProductLite = { id: string; name: string };
 type Draft = { id: string | null; question: string; answer: string; product_id: string | null };
@@ -104,7 +105,7 @@ function KnowledgeView() {
             Edge-функция ai-chat собирает ответ из трёх источников: эти пары «вопрос — ответ»,
             системный промпт и стиль общения из «Настроек» (system_prompt / reply_style),
             а также шаблоны быстрых ответов reply_templates из чатов. Всё, что вы сохраняете
-            через «✨ Обучить Z.ai этому ответу?», попадает в блок ниже и используется автоматически.
+            через «✨ Обучить ИИ этому ответу?», попадает в блок ниже и используется автоматически.
           </p>
         </div>
       </Card>
@@ -132,7 +133,7 @@ function KnowledgeView() {
               Выученные ответы из чатов <span className="text-[#8E8E93] font-normal">({learned.length})</span>
             </h3>
             <p className="text-xs text-[#8E8E93] px-1">
-              Пары, сохранённые через карточку «✨ Обучить Z.ai этому ответу?» после ручного ответа покупателю.
+              Пары, сохранённые через карточку «✨ Обучить ИИ этому ответу?» после ручного ответа покупателю.
             </p>
             {learned.length ? (
               <div className="grid gap-3 md:grid-cols-2">{learned.map(knowledgeCard)}</div>

@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, ChevronLeft, Loader2, MoreVertical, Plus, RefreshCw, Search, Send, Sparkles, StickyNote, Trash2 } from "lucide-react";
-import { supabase, type Chat, type Message, type Product, type ReplyTemplate } from "@/lib/db";
+import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate } from "@/lib/db";
 import { loadChats, loadMessages, sendChatMessage, syncAvito } from "@/lib/api";
 import { Button } from "@/components/ui";
 
 const ESCALATION_WORDS = ["брак", "жалоба", "возврат", "скидк", "дешевле", "торг"];
 
 // Системные чаты Авито не показываем: это внутренние чаты приложения,
-// а не диалоги с покупателями.
-const SYSTEM_CHAT_NAMES = ["авито", "поддержка авито"];
+// а не диалоги с покупателями. Сюда же — чат вкладки «ИИ» (Z.ai ассистент):
+// это разговор продавца с ассистентом, а не диалог с покупателем.
+const SYSTEM_CHAT_NAMES = ["авито", "поддержка авито", HUB_CHAT_NAME.toLowerCase()];
 
 type LastInfo = { text: string; role: string; at: string };
 
@@ -188,7 +189,11 @@ function ChatView() {
 
   async function saveKnowledge() {
     if (!teachPair || !activeId) return;
-    await supabase.from("knowledge_items").insert({ product_id: null, question: teachPair.question, answer: teachPair.answer });
+    // source: "chat" — пара попадёт в блок «Выученные ответы из чатов»
+    // Базы знаний. Если миграция с колонкой source ещё не применена,
+    // повторяем вставку без source (как раньше).
+    const { error } = await supabase.from("knowledge_items").insert({ product_id: null, question: teachPair.question, answer: teachPair.answer, source: "chat" });
+    if (error) await supabase.from("knowledge_items").insert({ product_id: null, question: teachPair.question, answer: teachPair.answer });
     setTeachPair(null);
   }
 

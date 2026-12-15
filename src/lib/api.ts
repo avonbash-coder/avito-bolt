@@ -47,7 +47,11 @@ async function callFn<T>(name: string, body: unknown): Promise<T> {
   return data as T;
 }
 
-export function sendChatMessage(chatId: string, message: string) { return callFn<{ reply: string; messageId: string; leadCreated: boolean }>("ai-chat", { chatId, message }); }
+export function sendChatMessage(chatId: string, message: string) { return callFn<{ reply: string; messageId: string; leadCreated: boolean; confidence: number | null; escalated: boolean }>("ai-chat", { chatId, message }); }
+/** Обучение ИИ из чата: пара «вопрос покупателя — ручной ответ продавца» пишется
+ *  в knowledge_items ТОЛЬКО через Edge-функцию ai-tools (X-App-Secret);
+ *  product_id берётся из чата на сервере, не из браузера. */
+export function saveKnowledge(chatId: string, question: string, answer: string) { return callFn<{ saved: boolean; id: string | null; product_id: string | null }>("ai-tools", { task: "saveKnowledge", chatId, question, answer }); }
 /** Вопрос продавца во вкладке «ИИ» (чат с Z.ai): тот же ai-chat в режиме hub — без лидов и эскалаций. */
 export function sendHubMessage(chatId: string, message: string) { return callFn<{ reply: string; messageId: string }>("ai-chat", { chatId, message, hub: true }); }
 export function askAnalytics(question: string) { return callFn<{ answer: string }>("ai-analytics", { question, mode: "analytics" }); }

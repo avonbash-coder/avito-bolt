@@ -20,16 +20,27 @@ export type Chat = { id: string; product_id: string | null; buyer_name: string; 
 export type Message = { id: string; chat_id: string; role: "buyer" | "assistant" | "seller"; text: string; confidence: number | null; created_at: string };
 export type Lead = { id: string; chat_id: string | null; product_id: string | null; buyer_name: string; contact: string; summary: string; variant_info: string; status: "new" | "accepted" | "declined"; created_at: string };
 export type ReplyTemplate = { id: string; title: string; body: string; created_at: string };
-export type Order = { id: string; external_id: string; buyer_name: string; item_title: string; amount: number; status: "new" | "completed" | "cancelled"; source: "manual" | "avito"; created_at: string };
+// stock_deducted: true — по заказу уже списана 1 шт. со склада (триггер
+// orders_auto_deduct_stock из миграции 20261215140000). Ставится автоматически
+// при переводе заказа в completed; до применения миграции поле undefined.
+export type Order = { id: string; external_id: string; buyer_name: string; item_title: string; amount: number; status: "new" | "completed" | "cancelled"; source: "manual" | "avito"; stock_deducted?: boolean; created_at: string };
 export type ReturnRow = { id: string; order_ref: string; buyer_name: string; reason: string; amount: number; status: "received" | "processed"; created_at: string };
 export type ReviewRow = { id: string; buyer_name: string; order_ref: string; review_text: string; status: "draft" | "sent"; created_at: string };
 export type WaitlistRow = { id: string; name: string; contact: string; product_id: string | null; desired: string; note: string; status: "waiting" | "notified" | "done"; created_at: string };
-export type StockMovement = { id: string; product_id: string | null; variant_name: string; qty: number; type: "arrival" | "audit"; diff: number; created_at: string };
+// type: 'arrival' — приход, 'audit' — ревизия, 'sale' — продажа по завершённому
+// заказу (авто-списание, diff = -1), 'writeoff' — списание брака/порчи
+// (зарезервировано, вставок пока нет).
+export type StockMovement = { id: string; product_id: string | null; variant_name: string; qty: number; type: "arrival" | "audit" | "sale" | "writeoff"; diff: number; created_at: string };
 
 // ИИ-ключи (таблица ai_keys, до 10 записей). api_key с сервера НЕ приходит
 // никогда — вместо него маска «••••1234» в поле key_mask. Чтение/запись только
 // через Edge-функцию ai-keys-api (service_role): у таблицы RLS без политик.
 export type AiKeyStatus = "ok" | "error" | "rate_limit" | "no_balance";
+
+// История импортов «Аналитики спроса» (опциональная таблица demand_history,
+// миграция 20261215120100). Пока SQL не применён — DemandView работает на
+// localStorage, это только резерв.
+export type DemandHistoryRow = { id: string; raw_text: string; entries: Array<{ query: string; count: number }>; queries_count: number; total_count: number; created_at: string };
 export type AiKeyRecord = {
   id: string;
   title: string;

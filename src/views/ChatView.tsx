@@ -72,6 +72,24 @@ function ChatView() {
     supabase.from("reply_templates").select("*").order("created_at").then(({ data }) => setTemplates(data ?? []));
   }, [refresh]);
 
+  // Авто-синхронизация с Авито при открытии «Чатов»: тихо в фоне,
+  // не чаще раза в минуту (защита от долбёжки при переключении вкладок).
+  // Новые сообщения подтягиваются сами — без нажатия кнопки ⟳.
+  useEffect(() => {
+    const SYNC_THROTTLE_KEY = "avitoLastAutoSyncAt";
+    const last = Number(localStorage.getItem(SYNC_THROTTLE_KEY) ?? "0");
+    if (Date.now() - last < 60_000) return;
+    localStorage.setItem(SYNC_THROTTLE_KEY, String(Date.now()));
+    (async () => {
+      try {
+        await syncAvito();
+        await refresh();
+      } catch (e) {
+        setError(`Автообновление из Авито не получилось: ${e instanceof Error ? e.message : "ошибка"}. Нажмите ⟳, чтобы повторить.`);
+      }
+    })();
+  }, [refresh]);
+
   // Открытый диалог: загрузка сообщений + живая подписка на новые.
   useEffect(() => {
     if (!activeId) return;

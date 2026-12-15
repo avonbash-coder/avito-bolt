@@ -262,7 +262,7 @@ function AiKeysSection() {
           <h4 className="text-sm font-medium text-white">{editingId ? "Редактирование ключа" : "Новый ключ/провайдер"}</h4>
           <label className="block">
             <span className="label">Название</span>
-            <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Z.ai Free 1, DeepSeek основной…" className="field mt-1" />
+            <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Например: Основной ключ, Запасной…" className="field mt-1" />
           </label>
           <label className="block">
             <span className="label">Провайдер</span>
@@ -492,8 +492,8 @@ function SettingsView() {
             {showAiDetails && (
               <div className="mt-2 space-y-1 bg-[#0F0F10] border border-[#2C2C2E] rounded-lg p-3 text-[#8E8E93]">
                 <p>HTTP-статус: <b className="text-white">{aiDetails.httpStatus ?? "—"}</b></p>
-                <p>Код Z.ai: <b className="text-white">{aiDetails.providerCode ?? "—"}</b></p>
-                <p>Сообщение Z.ai: {aiDetails.providerMessage ?? "—"}</p>
+                <p>Код провайдера: <b className="text-white">{aiDetails.providerCode ?? "—"}</b></p>
+                <p>Сообщение провайдера: {aiDetails.providerMessage ?? "—"}</p>
                 <p>Модель: {aiDetails.model ?? "—"}</p>
                 <p className="break-all">Эндпоинт: {aiDetails.endpoint ?? "—"}</p>
                 {aiDetails.retried && <p>Автоповтор через 2 секунды был выполнен — результат тот же.</p>}
@@ -521,7 +521,7 @@ function SettingsView() {
           <Store className="w-5 h-5" />
           <h3 className="font-medium text-white">Кабинет аналитики (второй аккаунт)</h3>
         </div>
-        <p className="text-xs text-[#8E8E93]">Ключи второго кабинета лежат в секретах AVITO2_CLIENT_ID, AVITO2_CLIENT_SECRET, AVITO2_USER_ID.</p>
+        <p className="text-xs text-[#8E8E93]">Ключи второго кабинета лежат в секретах AVITO2_CLIENT_ID, AVITO2_CLIENT_SECRET, AVITO2_USER_ID. Используются ТОЛЬКО для анализа спроса (раздел «Аналитика спроса»): объявления, чаты и заказы работают от основного кабинета.</p>
         <Button variant="primary" onClick={() => checkAvito(true)} disabled={checking === "avito2"}>{checking === "avito2" ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <KeyRound className="w-4 h-4 inline mr-2" />}{checking === "avito2" ? "Проверка…" : "Проверить кабинет аналитики"}</Button>
         {avito2Log.length > 0 && <div className="text-sm space-y-1">{avito2Log.map((line) => <p key={line} className={line.startsWith("✅") ? "text-[#00D26A]" : line.startsWith("❌") ? "text-[#FF6B5E]" : "text-[#8E8E93] text-xs"}>{line}</p>)}</div>}
       </div>

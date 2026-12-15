@@ -151,6 +151,10 @@ Deno.serve(async (req: Request) => {
     if (escalated) {
       await supabase.from("messages").update({ confidence }).eq("id", saved?.id);
       await supabase.from("chats").update({ needs_attention: true }).eq("id", chatId);
+    } else {
+      // Ответ отправлен — диалог больше не «требует ответа»:
+      // бейдж непрочитанных в нижней навигации погаснет сам.
+      await supabase.from("chats").update({ needs_attention: false }).eq("id", chatId);
     }
 
     await supabase.from("chats").update({ updated_at: new Date().toISOString() }).eq("id", chatId);

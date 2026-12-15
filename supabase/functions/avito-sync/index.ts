@@ -156,8 +156,19 @@ Deno.serve(async (req: Request) => {
         if (!insErr) importedMessages++;
       }
 
+      // Флаг «требует ответа»: по последнему сообщению из Авито.
+      // Если покупателю ещё не ответили — бейдж в навигации загорится,
+      // если последнее сообщение от продавца — ответ дан, гасим.
+      const withText = messages.filter((m) => extractText(m.content).trim());
+      const lastMsg = withText.length
+        ? withText.reduce((a, b) => ((b.created ?? 0) >= (a.created ?? 0) ? b : a))
+        : null;
+
       // update timestamp
-      await supabase.from("chats").update({ updated_at: new Date().toISOString() }).eq("id", localChat.id);
+      await supabase.from("chats").update({
+        updated_at: new Date().toISOString(),
+        ...(lastMsg ? { needs_attention: lastMsg.direction === "in" } : {}),
+      }).eq("id", localChat.id);
     }
 
     return jsonResponse({ importedChats, importedMessages });

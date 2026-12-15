@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   BarChart3, Bell, ClipboardList, Eye, FileText, Heart, Home, Image, LayoutDashboard,
   MessageCircle, MessageSquareText, Package, PackageOpen, Plus, PlusSquare, RotateCcw, Search, Settings,
@@ -17,6 +17,7 @@ import StockView from "@/views/StockView";
 import AiToolsView from "@/views/AiToolsView";
 import SettingsView from "@/views/SettingsView";
 import ProductsView from "@/views/ProductsView";
+import { supabase } from "@/lib/db";
 
 type MenuItem = { id: string; label: string; icon: typeof LayoutDashboard };
 type Tab = "home" | "chats" | "stock" | "listings" | "profile";
@@ -223,6 +224,30 @@ function ProfileScreen({ onOpen }: { onOpen: (id: string) => void }) {
 function App() {
   const [tab, setTab] = useState<Tab>("home");
   const [menuItem, setMenuItem] = useState<string | null>(null);
+  const [unread, setUnread] = useState(0);
+
+  // Бейдж на «Чатах»: реальное число диалогов, требующих ответа
+  // (needs_attention = true). Счётчик обновляется сам при любом
+  // изменении таблицы chats (Realtime).
+  useEffect(() => {
+    let alive = true;
+    async function refresh() {
+      const { count } = await supabase
+        .from("chats")
+        .select("id", { count: "exact", head: true })
+        .eq("needs_attention", true);
+      if (alive) setUnread(count ?? 0);
+    }
+    void refresh();
+    const channel = supabase
+      .channel("nav-chats-unread")
+      .on("postgres_changes", { event: "*", schema: "public", table: "chats" }, () => { void refresh(); })
+      .subscribe();
+    return () => {
+      alive = false;
+      void supabase.removeChannel(channel);
+    };
+  }, []);
 
   const tabs: { id: Tab; icon: typeof Home; label: string }[] = [
     { id: "home", icon: Home, label: "Главная" },
@@ -257,7 +282,14 @@ function App() {
           <nav className="fixed bottom-0 left-0 right-0 z-40 max-w-md mx-auto bg-[#1C1C1E] border-t border-[#2C2C2E] flex">
             {tabs.map(({ id, icon: Icon, label }) => (
               <button key={id} onClick={() => { setMenuItem(null); setTab(id); }} className={`flex-1 flex flex-col items-center py-3 gap-1 transition-colors ${tab === id ? "text-[#A855F7]" : "text-[#8E8E93]"}`}>
-                <Icon className="w-6 h-6" />
+                <span className="relative">
+                  <Icon className="w-6 h-6" />
+                  {id === "chats" && unread > 0 && (
+                    <span className="absolute -top-1.5 -right-2.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#FF3B30] text-white text-[10px] font-bold flex items-center justify-center border-2 border-[#1C1C1E]">
+                      {unread > 99 ? "99+" : unread}
+                    </span>
+                  )}
+                </span>
                 <span className="text-[10px]">{label}</span>
               </button>
             ))}

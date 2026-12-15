@@ -98,7 +98,9 @@ export function aiKeysDelete(id: string) {
   return callFn<{ ok: boolean }>("ai-keys-api", { action: "delete", id });
 }
 
-/** Проверочный ping конкретного ключа. Возвращает статус и код ошибки провайдера (без ключа). */
+/** Проверочный ping конкретного ключа. Возвращает статус и код ошибки провайдера (без ключа).
+ *  requestedModel — модель, записанная у ключа; model — фактическая ответившая
+ *  (может отличаться, если приложение автоматически переключилось на запасную). */
 export function aiKeysCheck(id: string) {
   return callFn<{
     ok: boolean;
@@ -109,6 +111,7 @@ export function aiKeysCheck(id: string) {
     providerMessage?: string;
     hint?: string;
     model?: string;
+    requestedModel?: string;
     endpoint?: string;
   }>("ai-keys-api", { action: "check", id });
 }

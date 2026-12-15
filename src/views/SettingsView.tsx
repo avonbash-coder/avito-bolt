@@ -4,12 +4,15 @@ import { aiKeysActivate, aiKeysCheck, aiKeysCreate, aiKeysDelete, aiKeysList, ai
 import type { AiKeyRecord, AiKeyStatus, Settings } from "@/lib/db";
 import { Button } from "@/components/ui";
 
-// Модель хранится в базе ЧИСТЫМ кодом (например "glm-4.7-flash") — именно его
+// Модель хранится в базе ЧИСТЫМ кодом (например "glm-4.5-flash") — именно его
 // отправляет бэкенд в API. Красивая подпись с припиской — только для списка.
+// Первой стоит glm-4.5-flash: из бесплатных моделей Z.ai она самая стабильная
+// (glm-4.7-flash в декабре 2026 часто отвечал «1305 перегружен»), а бэкенд
+// всё равно автоматически пробует обе бесплатные, если выбранная перегружена.
 const PROVIDER_MODELS: Record<string, { value: string; label: string }[]> = {
   "Z.ai (GLM)": [
-    { value: "glm-4.7-flash", label: "glm-4.7-flash (Бесплатно)" },
     { value: "glm-4.5-flash", label: "glm-4.5-flash (Бесплатно)" },
+    { value: "glm-4.7-flash", label: "glm-4.7-flash (Бесплатно)" },
     { value: "glm-4.6", label: "glm-4.6 (Платная)" },
   ],
   "OpenRouter": [
@@ -25,7 +28,7 @@ const PROVIDER_MODELS: Record<string, { value: string; label: string }[]> = {
   ],
 };
 
-/** Оставляет только чистый код модели: "glm-4.7-flash (Бесплатно)" → "glm-4.7-flash". */
+/** Оставляет только чистый код модели: "glm-4.5-flash (Бесплатно)" → "glm-4.5-flash". */
 function cleanModel(name: string): string {
   const i = (name ?? "").indexOf("(");
   return (i > 0 ? name.slice(0, i) : name).trim();
@@ -33,7 +36,7 @@ function cleanModel(name: string): string {
 
 // Пресеты провайдеров для формы «ИИ-ключи»: label → Base URL по умолчанию.
 const KEY_PROVIDER_PRESETS: { label: string; baseUrl: string; model: string }[] = [
-  { label: "Z.ai (GLM)", baseUrl: "https://api.z.ai/api/paas/v4", model: "glm-4.7-flash" },
+  { label: "Z.ai (GLM)", baseUrl: "https://api.z.ai/api/paas/v4", model: "glm-4.5-flash" },
   { label: "Z.ai Coding Plan", baseUrl: "https://api.z.ai/api/coding/paas/v4", model: "glm-4.6" },
   { label: "DeepSeek", baseUrl: "https://api.deepseek.com", model: "deepseek-chat" },
   { label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-chat" },
@@ -171,21 +174,29 @@ function AiKeysSection() {
     finally { setBusyId(null); }
   }
 
-  async function checkKey(id: string) {
-    setCheckingId(id); setCheckInfo(null);
+  async function checkKey(key: AiKeyRecord) {
+    setCheckingId(key.id); setCheckInfo(null);
     try {
-      const res = await aiKeysCheck(id);
+      const res = await aiKeysCheck(key.id);
       setCheckInfo(res.ok
-        ? { keyId: id, ok: true, text: `Проверка прошла: модель ${res.model ?? "—"} отвечает.`, className: "text-[#00D26A]" }
+        ? {
+            keyId: key.id, ok: true,
+            // Если основная модель ключа временно не ответила (перегружена),
+            // а запасная бесплатная ответила — сообщаем это честно.
+            text: res.model && res.requestedModel && res.model !== res.requestedModel
+              ? `Проверка прошла: модель ${res.requestedModel} сейчас не отвечает, но запасная ${res.model} работает — приложение будет пользоваться ею автоматически.`
+              : `Проверка прошла: модель ${res.model ?? "—"} отвечает.`,
+            className: "text-[#00D26A]",
+          }
         : {
-            keyId: id, ok: false,
+            keyId: key.id, ok: false,
             text: `${res.hint || res.error || "Проверка не прошла"}${res.providerCode ? ` [код ${res.providerCode}${res.httpStatus ? `, HTTP ${res.httpStatus}` : ""}]` : ""}`,
             className: "text-[#FF6B5E]",
           });
       // last_status обновился на сервере — тихо перезагружаем список статусов.
       load();
     } catch (e) {
-      setCheckInfo({ keyId: id, ok: false, text: e instanceof Error ? e.message : "Ошибка проверки", className: "text-[#FF6B5E]" });
+      setCheckInfo({ keyId: key.id, ok: false, text: e instanceof Error ? e.message : "Ошибка проверки", className: "text-[#FF6B5E]" });
     } finally {
       setCheckingId(null);
     }
@@ -203,7 +214,8 @@ function AiKeysSection() {
       <p className="text-xs text-[#8E8E93]">
         Запасные варианты ключей и провайдеров. Активный ключ обслуживает все ИИ-задачи; если у него
         кончился баланс/пакет (1113), сработал лимит (1302/1305) или провайдер вернул 5xx — приложение
-        автоматически пробует следующий по приоритету, а последним — резерв AI_API_KEY из Secrets.
+        сначала пробует ту же модель на запасной бесплатной (если обе перегружены — они у Z.ai перегружаются
+        по очереди), затем следующий ключ по приоритету, а последним — резерв AI_API_KEY из Secrets.
         Ключи лежат только на сервере: здесь видна маска вида {keys[0]?.key_mask ?? "••••1234"} и статус, сам ключ не показывается.
       </p>
 
@@ -235,7 +247,7 @@ function AiKeysSection() {
                 </p>
                 {key.last_error && <p className="text-xs text-[#FF6B5E]">{key.last_error}</p>}
                 <div className="flex flex-wrap gap-2 pt-1">
-                  <Button variant="secondary" onClick={() => checkKey(key.id)} disabled={checkingId === key.id}>
+                  <Button variant="secondary" onClick={() => checkKey(key)} disabled={checkingId === key.id}>
                     {checkingId === key.id ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <Activity className="w-4 h-4 inline mr-2" />}
                     {checkingId === key.id ? "Проверка…" : "Проверить"}
                   </Button>
@@ -277,7 +289,7 @@ function AiKeysSection() {
           </label>
           <label className="block">
             <span className="label">Модель</span>
-            <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="glm-4.7-flash" className="field mt-1" />
+            <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="glm-4.5-flash" className="field mt-1" />
           </label>
           <label className="block">
             <span className="label">API-ключ {editingId && "(оставьте пустым, чтобы не менять)"}</span>
@@ -358,7 +370,11 @@ function SettingsView() {
       const res = await runAiTool("ping", {}) as { result: string; model?: string; endpoint?: string; keyTitle?: string; keySource?: "db" | "env" };
       const usedModel = res.model || cleanModel(s.ai_model);
       const keyLine = res.keyTitle ? ` Использован вариант: «${res.keyTitle}»${res.keySource === "env" ? " (резерв из Secrets)" : ""}.` : "";
-      setAiLog([`✅ Связь с ИИ есть (${s.ai_provider}, модель ${usedModel}).${keyLine}`]);
+      // Если выбранная модель была перегружена и бэкенд ответил запасной — говорим об этом честно.
+      const fallbackNote = res.model && res.model !== cleanModel(s.ai_model)
+        ? ` Выбранная модель ${cleanModel(s.ai_model)} сейчас не отвечает — ответил запасной ${res.model} (переключение произошло автоматически).`
+        : "";
+      setAiLog([`✅ Связь с ИИ есть (${s.ai_provider}, модель ${usedModel}).${keyLine}${fallbackNote}`]);
     } catch (e) {
       const err = e instanceof ApiError ? e : new ApiError(e instanceof Error ? e.message : "Ошибка проверки");
       const lines: string[] = [`❌ ${err.hint || err.message || "Ошибка проверки"}`];
@@ -367,7 +383,7 @@ function SettingsView() {
         lines.push("Проверьте ключ: если он выпущен из подписки GLM Coding Plan — поменяйте Base URL на https://api.z.ai/api/coding/paas/v4, сохраните и повторите проверку. Если ключ обычный (Standard API) — проверьте баланс в кабинете Z.ai.");
       }
       if (err.providerCode === "1211") {
-        lines.push("В списке моделей выберите чистое имя без приписок, например glm-4.7-flash, и сохраните.");
+        lines.push("В списке моделей выберите чистое имя без приписок, например glm-4.5-flash, и сохраните.");
       }
       setAiLog(lines);
       setAiDetails({
@@ -472,6 +488,10 @@ function SettingsView() {
               <option value={cleanModel(settings.ai_model)}>{cleanModel(settings.ai_model)}</option>
             )}
           </select>
+          <span className="block text-[11px] text-[#8E8E93] mt-1">
+            Бесплатные модели Z.ai перегружаются по очереди: если выбранная отвечает «перегружена» (код 1305),
+            приложение автоматически пробует соседнюю бесплатную — вам ничего делать не нужно.
+          </span>
         </label>
         <label className="block">
           <span className="label">Base URL (если нужен)</span>

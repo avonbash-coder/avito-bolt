@@ -10,7 +10,8 @@
  *   3. Подбирает человекопонятную подсказку на русском (hint) по коду Z.ai
  *      (1113, 1302, 1305, 1308, 1310, 1311, 1313, 1316, 1317, 1211, ...).
  *   4. При «временных» 429 (1302 rate limit / 1305 перегрузка) и 5xx делает
- *      ОДИН автоповтор через 2 секунды. Код 1113 НЕ повторяется — причина
+ *      автоповторы: 2 попытка через 2 секунды, 3 попытка ещё через 5 секунд
+ *      (по умолчанию attempts = 3). Код 1113 НЕ повторяется — причина
  *      в настройках (ключ/эндпоинт/баланс), повтор ничего не изменит.
  *   5. Нигде не логирует и не возвращает AI_API_KEY и APP_SHARED_SECRET.
  *
@@ -79,11 +80,11 @@ function readProviderError(raw: string): { code?: string; message?: string } {
 function hintFor(status: number, code: string | undefined, model: string): string {
   switch (code) {
     case "1113":
-      return "Нет баланса или пакета у ключа Z.ai. Если ключ выпущен для подписки GLM Coding Plan — смените Base URL на https://api.z.ai/api/coding/paas/v4 (подписка работает только на этом адресе). Если ключ обычный (Standard API) — проверьте баланс в кабинете Z.ai и что модель бесплатная: glm-4.7-flash или glm-4.5-flash.";
+      return "Нет баланса или пакета у ключа Z.ai. Если ключ выпущен для подписки GLM Coding Plan — смените Base URL на https://api.z.ai/api/coding/paas/v4 (подписка работает только на этом адресе). Если ключ обычный (Standard API) — проверьте баланс в кабинете Z.ai и что модель бесплатная: glm-4.7-flash или glm-4.5-flash. Для анализа фото нужна модель glm-4.5v — на ней требуется небольшой баланс.";
     case "1302":
-      return "Слишком много запросов подряд: у бесплатных Flash-моделей Z.ai допускается почти один одновременный запрос. Подождите 10–30 секунд и повторите.";
+      return "Слишком много запросов подряд: у бесплатных Flash-моделей Z.ai допускается почти один одновременный запрос. Подождите 10–30 секунд и повторите. Если ошибка повторяется часто — добавьте запасной ключ в блок «ИИ-ключи» (Настройки) или выберите другую бесплатную модель (например glm-4.5-flash).";
     case "1305":
-      return "Серверы Z.ai временно перегружены. Подождите 10–30 секунд и повторите — обычно помогает со 2–3 попытки.";
+      return "Серверы Z.ai временно перегружены — обычно помогает повтор через 10–30 секунд. Если «перегружен» случается часто — добавьте запасной ключ в блок «ИИ-ключи» (Настройки) или выберите другую бесплатную модель (например glm-4.5-flash).";
     case "1308":
     case "1310":
     case "1316":
@@ -92,7 +93,7 @@ function hintFor(status: number, code: string | undefined, model: string): strin
     case "1309":
       return "Подписка GLM Coding Plan истекла. Продлите её на z.ai/subscribe или используйте обычный ключ Standard API с бесплатной моделью.";
     case "1311":
-      return `Модель ${model || "выбранная"} не входит в ваш тариф Z.ai. Выберите бесплатную Flash-модель (glm-4.7-flash, glm-4.5-flash) или другой тариф.`;
+      return `Модель ${model || "выбранная"} не входит в ваш тариф Z.ai. Выберите бесплатную Flash-модель (glm-4.7-flash, glm-4.5-flash) или другой тариф. Для анализа фото используется модель glm-4.5v — на ней нужен небольшой баланс.`;
     case "1313":
       return "Частота запросов ограничена политикой честного использования Z.ai. Сделайте паузу на несколько минут.";
     case "1315":
@@ -140,7 +141,8 @@ export type CallLlmOptions = {
   model: string;
   /** Тело запроса без поля model — model добавляется автоматически (очищенное). */
   payload: Record<string, unknown>;
-  /** Сколько попыток всего (по умолчанию 2: основная + один автоповтор). */
+  /** Сколько попыток всего (по умолчанию 3: основная + два автоповтора
+   *  при 429/5xx с паузами 2 и 5 секунд). */
   attempts?: number;
   /** Таймаут одного запроса, мс (по умолчанию 30000). */
   timeoutMs?: number;
@@ -150,7 +152,7 @@ export type CallLlmOptions = {
 export async function callLlm(opts: CallLlmOptions): Promise<CallLlmResult> {
   const endpoint = `${opts.baseUrl.replace(/\/+$/, "")}/chat/completions`;
   const model = sanitizeModel(opts.model);
-  const attempts = Math.max(1, opts.attempts ?? 2);
+  const attempts = Math.max(1, opts.attempts ?? 3);
   const timeoutMs = opts.timeoutMs ?? 30_000;
 
   let lastError: LlmError | null = null;
@@ -211,12 +213,13 @@ export async function callLlm(opts: CallLlmOptions): Promise<CallLlmResult> {
     };
     lastError = new LlmError(humanMessage(details), details);
 
-    // один автоповтор — только для «временных» проблем
+    // автоповторы — только для «временных» проблем (429 rate limit/перегрузка, 5xx)
     const transient429 =
       res.status === 429 && (!code || code === "1302" || code === "1305");
     const serverBusy = res.status === 500 || res.status === 503;
     if (attempt < attempts && (transient429 || serverBusy)) {
-      await new Promise((r) => setTimeout(r, 2000));
+      // первая пауза 2 секунды, вторая подольше — 5 секунд
+      await new Promise((r) => setTimeout(r, attempt === 1 ? 2000 : 5000));
       continue;
     }
     throw lastError;

@@ -13,6 +13,9 @@
 # - JWT-проверка с публичным ключом ничего не защищает: ключ и так лежит
 #   в браузере. Настоящая защита каждой функции — проверка заголовка
 #   X-App-Secret (секрет APP_SHARED_SECRET) внутри кода.
+#
+# ВАЖНО: каждая НОВАЯ функция обязана появляться здесь с verify_jwt = false,
+# иначе после деплоя шлюз начнёт отклонять запросы (500/401 Invalid JWT).
 
 [functions.ai-chat]
 verify_jwt = false
@@ -33,4 +36,7 @@ verify_jwt = false
 verify_jwt = false
 
 [functions.settings-api]
+verify_jwt = false
+
+[functions.ai-keys-api]
 verify_jwt = false

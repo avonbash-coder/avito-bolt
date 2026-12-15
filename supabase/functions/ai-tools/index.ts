@@ -4,11 +4,16 @@ import { callLlmChain, DEFAULT_BASE_URL, DEFAULT_MODEL } from "../_shared/keys.t
 
 /*
  * ai-tools — сервисные ИИ-задачи (фото, тексты, заголовки, разбор объявления,
- * а также task=ping для проверки связи с ИИ из «Настроек» и
- * task=saveKnowledge — обучение ИИ из чата: сохраняет пару «вопрос покупателя —
- * ответ продавца» в knowledge_items. Прямой записи из браузера нет: запрос идёт
- * только сюда, с заголовком X-App-Secret; product_id берётся из чата на сервере.
- * СЕКРЕТЫ: APP_SHARED_SECRET, AI_API_KEY (резерв), SITE_ORIGIN (необязательно).
+ * task=ping для проверки связи из «Настроек» и task=saveKnowledge — обучение
+ * ИИ из чата. СЕКРЕТЫ: APP_SHARED_SECRET, AI_API_KEY (резерв), SITE_ORIGIN.
+ *
+ * «Уникализация фото» (task=photoAdvice) умеет СМОТРЕТЬ на фото: фронтенд
+ * сжимает выбранную в галерее телефона картинку до ≤1024px и передаёт
+ * data:image/... в params.image. Для Z.ai запрос с фото автоматически
+ * идёт на зрительную модель glm-4.5v (текстовые модели фото не видят,
+ * зрительная платная — копейки за анализ). Другие провайдеры (OpenRouter
+ * и т.д.) получают фото со своей моделью-кандидатом.
+ *
  * Ключи ИИ: сначала активный ключ из таблицы ai_keys (до 10 вариантов,
  * автопереключение при 1113/1302/1305/5xx), резерв — AI_API_KEY из Secrets
  * с Base URL/моделью из таблицы settings.
@@ -45,6 +50,9 @@ const prompts: Record<string, string> = {
   analyzeListing: "Ты эксперт по продажам на Авито. Разбери объявление: сильные стороны, слабые места, что исправить, оценка из 10.",
   reviewForBuyer: "Ты помогаешь продавцу Авито написать отзыв о покупателе. Напиши готовый текст отзыва: 3–5 предложений, тепло и по делу — поблагодари покупателя за покупку и быструю связь, упомяни товар или номер заказа и мягко попроси оставить ответный отзыв. Без клише, без рекламы и без лишних вопросов.",
 };
+
+/** Зрительная модель Z.ai для анализа фото (текстовые модели фото не видят). */
+const VISION_MODEL_ZAI = "glm-4.5v";
 
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 200, headers: corsHeaders });
@@ -94,9 +102,8 @@ Deno.serve(async (req: Request) => {
     }
 
     // Обучение ИИ из чата (карточка «✨ Обучить ИИ этому ответу?» в «Чатах»):
-    // сохраняем question (последний вопрос покупателя) + answer (ручной ответ
-    // продавца) в knowledge_items с source='chat'. Товар берём из чата на
-    // сервере — браузер product_id не передаёт и не может подменить.
+    // сохраняем question (вопрос покупателя) + answer (ручной ответ продавца)
+    // в knowledge_items с source='chat'. Товар берём из чата на сервере.
     if (task === "saveKnowledge") {
       const question = String(body?.question ?? "").trim().slice(0, 2000);
       const answer = String(body?.answer ?? "").trim().slice(0, 8000);
@@ -133,23 +140,68 @@ Deno.serve(async (req: Request) => {
 
     if (typeof task !== "string" || !prompts[task]) return jsonResponse({ error: "Неизвестная задача ИИ" }, 400);
 
-    const userText = Object.entries((params ?? {}) as Record<string, unknown>).map(([key, value]) => `${key}: ${String(value)}`).join("\n");
+    // Фото для «Уникализации фото»: data:image/... (телефонное фото, сжатое
+    // браузером до ≤1024px). Больше 4 МБ не принимаем — это уже не фото, а баг.
+    const image = task === "photoAdvice"
+      && typeof params?.image === "string"
+      && params.image.startsWith("data:image/")
+      && params.image.length > 50
+      && params.image.length < 4_000_000
+        ? params.image
+        : "";
+
+    // В userText — только текстовые параметры, без самого фото (иначе в промпт
+    // попал бы гигантский base64).
+    const userText = Object.entries((params ?? {}) as Record<string, unknown>)
+      .filter(([key]) => key !== "image")
+      .map(([key, value]) => `${key}: ${String(value)}`)
+      .join("\n");
     const storeContext = task === "reviewForBuyer" && settings?.system_prompt?.trim()
       ? ` Контекст магазина (общая инструкция продавца): ${settings.system_prompt.trim()}`
       : "";
+
+    // Для фото системная инструкция расширена: модель должна разобрать
+    // приложенное фото конкретно, а не давать общие советы.
+    const systemPrompt = image
+      ? [
+          prompts[task],
+          "Вам дано фото товара продавца — разберите именно его: фон, свет, ракурсы, помехи в кадре, качество и как фото выглядит на фоне конкурентов на Авито.",
+          "Дайте конкретные действия: что изменить, как переснять, в каком порядке ставить фото в объявлении, и что сделать, чтобы фото выглядело уникальным и дорогим.",
+          "Ответ на русском, короткими нумерованными пунктами, без воды.",
+          settings?.reply_style ? `Стиль продавца: ${settings.reply_style}` : "",
+        ].filter(Boolean).join(" ")
+      : `${prompts[task]} Отвечай на русском. ${settings?.reply_style ? `Стиль продавца: ${settings.reply_style}` : ""}${storeContext}`;
+
+    // Мультимодальный запрос: фото (image_url) + текст в одном сообщении.
+    // Формат OpenAI-совместимый, Z.ai его поддерживает (docs.z.ai/guides/vlm).
+    const userContent: unknown = image
+      ? [
+          { type: "image_url", image_url: { url: image } },
+          { type: "text", text: userText || "Разбери это фото товара для объявления на Авито." },
+        ]
+      : userText;
+
+    // На Z.ai запросы с фото идут на зрительную модель glm-4.5v: текстовые
+    // модели (glm-4.7-flash и др.) картинки не видят. Другие провайдеры
+    // (OpenRouter и т.д.) используют модель своего ключа как есть.
+    const modelOverride = image
+      ? (c: { baseUrl: string }) => (/z\.ai/i.test(c.baseUrl) ? VISION_MODEL_ZAI : undefined)
+      : undefined;
+
     const result = await callLlmChain(supabase, {
       fallbackBaseUrl,
       fallbackModel,
+      modelOverride,
       payload: {
         temperature: 0.75,
-        max_tokens: 1400,
+        max_tokens: image ? 1600 : 1400,
         messages: [
-          { role: "system", content: `${prompts[task]} Отвечай на русском. ${settings?.reply_style ? `Стиль продавца: ${settings.reply_style}` : ""}${storeContext}` },
-          { role: "user", content: userText },
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userContent },
         ],
       },
     });
-    return jsonResponse({ result: result.content });
+    return jsonResponse({ result: result.content, model: result.model });
   } catch (error) {
     const { status, body: payload } = llmErrorPayload(error);
     return jsonResponse(payload, status);

@@ -18,6 +18,11 @@
  *   * если не сработал ни один вариант — понятная сводная ошибка
  *     без упоминания ключей.
  *
+ * modelOverride (необязательно): позволяет подменить модель для конкретного
+ * кандидата. Используется для анализа фото в «Уникализации фото»: текстовые
+ * модели не видят картинки, поэтому запросы с фото на Z.ai идут
+ * на зрительную модель glm-4.5v (платная, копейки за запрос).
+ *
  * БЕЗОПАСНОСТЬ: api_key нигде не логируется и не возвращается наружу.
  */
 
@@ -176,9 +181,12 @@ export type ChainOptions = {
   fallbackModel: string;
   /** Тело запроса без поля model — добавляется для каждого варианта свой. */
   payload: Record<string, unknown>;
-  /** Попыток на один вариант (по умолчанию 2: основная + автоповтор при 429/5xx). */
+  /** Попыток на один вариант (по умолчанию у callLlm — 3: основная + автоповторы при 429/5xx). */
   attempts?: number;
   timeoutMs?: number;
+  /** Подмена модели для конкретного кандидата: например, зрительная модель
+   *  glm-4.5v для анализа фото на Z.ai. Не задано — модель кандидата. */
+  modelOverride?: (candidate: { baseUrl: string; model: string }) => string | undefined;
 };
 
 /**
@@ -208,11 +216,13 @@ export async function callLlmChain(supabase: SupabaseClient, args: ChainOptions)
 
   for (const candidate of candidates) {
     lastCandidate = candidate;
+    // Фактическая модель: подмена (например, зрение для фото) или модель кандидата
+    const effectiveModel = args.modelOverride?.(candidate) ?? candidate.model;
     try {
       const res = await callLlm({
         baseUrl: candidate.baseUrl,
         apiKey: candidate.apiKey,
-        model: candidate.model,
+        model: effectiveModel,
         payload: args.payload,
         attempts: args.attempts,
         timeoutMs: args.timeoutMs,
@@ -225,7 +235,7 @@ export async function callLlmChain(supabase: SupabaseClient, args: ChainOptions)
         endpoint: res.endpoint,
         model: res.model,
         httpStatus: res.httpStatus,
-        used: { source: candidate.source, title: candidate.title, model: candidate.model, priority: candidate.priority },
+        used: { source: candidate.source, title: candidate.title, model: res.model, priority: candidate.priority },
       };
     } catch (e) {
       const err = e instanceof LlmError ? e : new LlmError(String(e), { httpStatus: 0 });
@@ -234,7 +244,7 @@ export async function callLlmChain(supabase: SupabaseClient, args: ChainOptions)
       const line = failureLine(candidate, err.details, err.message);
       failures.push(line);
       if (candidate.source === "db" && candidate.id) {
-        await markKeyStatus(supabase, candidate.id, status, `${line} (модель ${candidate.model})`);
+        await markKeyStatus(supabase, candidate.id, status, `${line} (модель ${effectiveModel})`);
       }
       if (!shouldTryNextKey(err)) break; // ошибка не «переходная» — дальше ключи не помогут
     }

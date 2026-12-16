@@ -1,0 +1,124 @@
+name: "Android Debug APK (trial)"
+
+# Сборка пробного debug APK (Capacitor 7.6.11).
+# Запуск: вручную (workflow_dispatch) или при пуше в ветку apk-trial.
+# На main этот файл не попадает — на main workflow автоматически не запускается.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - apk-trial
+
+permissions:
+  contents: read
+
+jobs:
+  build-debug-apk:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Install web dependencies
+        run: npm ci
+
+      # Секреты передаются только через env конкретного шага и не печатаются в лог.
+      - name: Build web app (vite -> dist/)
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_APP_SHARED_SECRET: ${{ secrets.VITE_APP_SHARED_SECRET }}
+        run: npm run build
+
+      # Capacitor не входит в package.json/package-lock.json: ставим в CI без записи в манифесты.
+      # @resvg/resvg-js — зависимость scripts/generate-app-assets.mjs.
+      - name: Install Capacitor 7.6.11 + assets tooling (--no-save)
+        run: |
+          npm install --no-save \
+            @capacitor/core@7.6.11 \
+            @capacitor/cli@7.6.11 \
+            @capacitor/android@7.6.11 \
+            @capacitor/assets@4.0.0 \
+            @resvg/resvg-js
+
+      # Обычный режим scripts/generate-app-assets.mjs: кладёт в assets/
+      # icon-only.png, icon-foreground.png, icon-background.png (1024x1024) и splash.png (2732x2732),
+      # затем @capacitor/assets generate --android рендерит mipmap/сплэш в android/app/src/main/res.
+      # Если @capacitor/assets не сработал — аварийный режим того же скрипта (--direct) пишет PNG в res/ напрямую.
+      - name: Generate app icon & splash
+        run: |
+          node scripts/generate-app-assets.mjs
+          npx @capacitor/assets generate --android \
+            --iconBackgroundColor '#000000' \
+            --iconBackgroundColorDark '#000000' \
+            --splashBackgroundColor '#000000' \
+            --splashBackgroundColorDark '#000000' \
+          || {
+            echo '@capacitor/assets не сработал — аварийный режим generate-app-assets.mjs --direct'
+            node scripts/generate-app-assets.mjs --direct
+          }
+
+      - name: Cap sync Android
+        run: npx cap sync android
+
+      # gradle-wrapper.jar не хранится в git (бинарник). Если его нет — скачиваем официальный
+      # из репозитория Gradle (тег v8.11.1, файл gradle/wrapper/gradle-wrapper.jar, 43583 байт)
+      # и сверяем SHA-256. При несовпадении — fallback: генерируем wrapper установленным Gradle
+      # (в чистой временной папке, чтобы не эвалюировать Android-проект).
+      - name: Ensure gradle-wrapper.jar (Gradle 8.11.1)
+        shell: bash
+        env:
+          EXPECTED_SHA256: 2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046
+          EXPECTED_SIZE: '43583'
+          JAR: android/gradle/wrapper/gradle-wrapper.jar
+        run: |
+          set -euo pipefail
+          if [ ! -f "$JAR" ]; then
+            echo "gradle-wrapper.jar отсутствует — скачиваем официальный (gradle/gradle v8.11.1)"
+            mkdir -p "$(dirname "$JAR")"
+            curl -fsSL --retry 3 -o "$JAR" \
+              "https://raw.githubusercontent.com/gradle/gradle/v8.11.1/gradle/wrapper/gradle-wrapper.jar"
+          fi
+          SIZE=$(stat -c%s "$JAR")
+          SHA=$(sha256sum "$JAR" | awk '{print $1}')
+          echo "gradle-wrapper.jar: size=${SIZE}, sha256=${SHA}"
+          if [ "$SIZE" != "$EXPECTED_SIZE" ] || [ "$SHA" != "$EXPECTED_SHA256" ]; then
+            echo "Контрольная сумма не совпала — fallback: gradle wrapper --gradle-version 8.11.1"
+            rm -f "$JAR"
+            WRAP_DIR="$(mktemp -d)"
+            ( cd "$WRAP_DIR" && gradle --no-daemon wrapper --gradle-version 8.11.1 )
+            cp "$WRAP_DIR/gradle/wrapper/gradle-wrapper.jar" "$JAR"
+            rm -rf "$WRAP_DIR"
+            SHA=$(sha256sum "$JAR" | awk '{print $1}')
+            echo "wrapper перегенерирован, sha256=${SHA}"
+          fi
+          test -f "$JAR"
+          echo "gradle-wrapper.jar готов."
+
+      - name: Make gradlew executable
+        run: chmod +x android/gradlew
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Assemble debug APK
+        run: cd android && ./gradlew assembleDebug --no-daemon
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: avito-assistant-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+          if-no-files-found: error

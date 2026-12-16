@@ -1,3 +1,7 @@
+import { createClient } from "npm:@supabase/supabase-js@2";
+import { corsPreflight, resolveCors } from "../_shared/cors.ts";
+import { acquireSetPriceSlot, inQuietHours, quietHoursRetryAfterSec, waitForMessageSlot } from "../_shared/rate-limit.ts";
+
 /*
  * avito-api — прямые запросы к API Авито (объявления, чаты, статистика,
  * отправка сообщений, смена цены, услуги продвижения).
@@ -7,29 +11,39 @@
  *   AVITO_CLIENT_ID      — Client ID основного кабинета
  *   AVITO_CLIENT_SECRET  — Client Secret основного кабинета
  *   AVITO_USER_ID        — User ID основного кабинета (необязательно:
- *                          user id теперь определяется сам через /core/v1/accounts/self,
- *                          как в рабочем старом приложении; секрет используется как запасной)
+ *                          user id определяется сам через /core/v1/accounts/self,
+ *                          секрет используется как запасной)
  *   AVITO2_CLIENT_ID     — Client ID второго кабинета
  *   AVITO2_CLIENT_SECRET — Client Secret второго кабинета
  *   AVITO2_USER_ID       — User ID второго кабинета (необязательно)
- *   SITE_ORIGIN          — (необязательно) строгий CORS
+ *   SITE_ORIGIN          — адрес сайта для строгого CORS (этап 1, пункт 6.4)
  *
  * Запрос { second: true } переключает на второй кабинет.
  * Значения секретов не логируются и не возвращаются клиенту.
  *
- * Диагностика ошибок: при сбое Avito возвращается { error, httpStatus, hint, endpoint }
- * — текст ошибки Авито и русская подсказка, что делать. Ключи не передаются.
+ * ДИАГНОСТИКА ОШИБОК: при сбое Avito возвращается
+ * { error, httpStatus, hint, endpoint } — текст ошибки Авито и русская
+ * подсказка, что делать. Ключи не передаются.
+ *
+ * ЭТАП 1 (пункты 6.1 / 6.3 / 6.4):
+ *   - строгий CORS: разрешены SITE_ORIGIN и localhost:5173, прочие
+ *     origins → HTTP 403 без CORS-заголовков;
+ *   - sendMessage — реальная отправка сообщения продавца в Авито
+ *     (метод /messenger/v1) + запись в messages (role 'seller',
+ *     avito_message_id, status 'sent', дедупликация по avito_message_id)
+ *     + гашение needs_attention; лимиты: 5 сообщений/мин, интервал
+ *     8–25 с (джиттер, короткая пауза ждётся на сервере), тихие часы
+ *     23:00–08:00 → HTTP 429 с retry_after_s; сбои Авито 429/5xx —
+ *     один автоповтор;
+ *   - setPrice — отдельный бакет лимита (6/мин, интервал 3 с).
  */
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": Deno.env.get("SITE_ORIGIN") ?? "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey, X-App-Secret",
-};
+type Headers = Record<string, string>;
 
-function jsonResponse(payload: unknown, status = 200) {
+function jsonResponse(payload: unknown, status = 200, cors: Headers = {}) {
   return new Response(JSON.stringify(payload), {
-    status, headers: { ...corsHeaders, "Content-Type": "application/json" },
+    status,
+    headers: { ...cors, "Content-Type": "application/json", "Vary": "Origin" },
   });
 }
 
@@ -214,7 +228,157 @@ async function resolveUserId(token: string, key: string, fallback: string): Prom
   });
 }
 
-async function dispatch(ctx: { token: string; key: string }, body: Body, fallbackUserId: string): Promise<unknown> {
+/** POST сообщения в чат Авито (метод /messenger/v1) с одним автоповтором 429/5xx (пункт 6.1). */
+async function postMessage(token: string, userId: number, avitoChatId: string, text: string): Promise<{ avitoMessageId: string | null }> {
+  const path = `/messenger/v1/accounts/${userId}/chats/${encodeURIComponent(avitoChatId)}/messages/`;
+  const call = () => fetch(`https://api.avito.ru${path}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ message: { text } }),
+  });
+  let response = await call();
+  if (response.status === 429 || response.status >= 500) {
+    await sleep(2000);
+    response = await call();
+  }
+  if (!response.ok) throw await avitoFailureFrom(response, path);
+  const data = await response.json().catch(() => null) as Record<string, unknown> | null;
+  const id = data?.id
+    ?? (data?.data as Record<string, unknown> | undefined)?.id
+    ?? (data?.message as Record<string, unknown> | undefined)?.id;
+  return { avitoMessageId: typeof id === "string" ? id : typeof id === "number" ? String(id) : null };
+}
+
+type SupabaseClient = Awaited<ReturnType<typeof createClient>>;
+
+/**
+ * sendMessage (пункт 6.1): реальная отправка сообщения продавца в Авито.
+ *   body: { action: "sendMessage", chatId: <uuid локального чата | avito_chat_id>, text }
+ * Порядок: тихие часы → лимит (5/мин, джиттер 8–25 с) → отправка в Авито
+ * (с автоповтором 429/5xx) → запись в messages (role 'seller',
+ * avito_message_id, status 'sent', дедупликация по avito_message_id) →
+ * обновление chats (updated_at, needs_attention=false).
+ * Локальный чат без avito_chat_id → просто запись в messages (status 'sent').
+ * Ошибки лимитов/тихих часов — HTTP 429 с retry_after_s.
+ */
+async function dispatchSendMessage(
+  ctx: { token: string; key: string },
+  supabase: SupabaseClient,
+  body: Body,
+  fallbackUserId: string,
+  cors: Headers,
+): Promise<Response> {
+  const text = String(body.text ?? "").trim();
+  if (!text) {
+    return jsonResponse({ error: "Пустой текст сообщения.", httpStatus: 400 }, 400, cors);
+  }
+
+  // chatId может быть uuid локального чата или avito_chat_id (старый вызов).
+  const chatIdInput = String(body.chatId ?? "");
+  if (!chatIdInput) {
+    return jsonResponse({ error: "Не указан идентификатор чата (chatId).", httpStatus: 400 }, 400, cors);
+  }
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const isUuid = uuidRe.test(chatIdInput);
+
+  let localChatId: string | null = null;
+  let avitoChatId: string | null = null;
+  if (isUuid) {
+    const { data: chat, error: chatErr } = await supabase
+      .from("chats").select("id, avito_chat_id").eq("id", chatIdInput).maybeSingle();
+    if (chatErr) throw new Error(chatErr.message);
+    if (chat) {
+      localChatId = chat.id;
+      avitoChatId = chat.avito_chat_id ?? null;
+    } else {
+      return jsonResponse({ error: "Локальный чат не найден.", httpStatus: 404 }, 404, cors);
+    }
+  } else {
+    // Совместимость со старым контрактом: передан avito_chat_id напрямую.
+    avitoChatId = chatIdInput;
+  }
+
+  // Локальный диалог без привязки к Авито — просто пишем сообщение в базу.
+  if (!avitoChatId) {
+    if (!localChatId) {
+      return jsonResponse({ error: "Для записи сообщения в базу нужен chatId локального чата.", httpStatus: 400 }, 400, cors);
+    }
+    const { data: saved, error: insErr } = await supabase
+      .from("messages").insert({ chat_id: localChatId, role: "seller", text, status: "sent" })
+      .select("id").maybeSingle();
+    if (insErr) throw new Error(insErr.message);
+    await supabase.from("chats").update({ needs_attention: false, updated_at: new Date().toISOString() }).eq("id", localChatId);
+    return jsonResponse({ data: { sent: false, local: true, messageId: saved?.id ?? null } }, 200, cors);
+  }
+
+  // Тихие часы 23:00–08:00 (пункт 6.3): отправка запрещена, текст не теряется.
+  if (inQuietHours()) {
+    return jsonResponse({
+      error: "Тихие часы (23:00–08:00): отправка сообщений покупателям в Авито приостановлена. Отправьте сообщение утром.",
+      httpStatus: 429,
+      quietHours: true,
+      retry_after_s: quietHoursRetryAfterSec(),
+      hint: "Окно 23:00–08:00 защищает аккаунт от ночных рассылок. Сообщение не отправлено и не записано — текст сохраняется в поле ввода приложения.",
+    }, 429, cors);
+  }
+
+  // Лимит: 5 сообщений/мин, интервал 8–25 с (джиттер). Короткую паузу
+  // (до 30 с) ждём прямо здесь, чтобы «пачка» не уходила в Авито мгновенно.
+  const slot = await waitForMessageSlot(supabase, 30_000);
+  if (!slot.ok) {
+    const d = slot.decision;
+    return jsonResponse({
+      error: d.reason === "rate_limit"
+        ? "Лимит отправки сообщений (5 в минуту) исчерпан — подождите немного и повторите."
+        : "Отправка сейчас невозможна: предыдущее сообщение ушло только что (интервал между сообщениями 8–25 секунд).",
+      httpStatus: 429,
+      rateLimited: true,
+      retry_after_s: d.retryAfterSec ?? Math.ceil((d.waitMs ?? 5000) / 1000),
+      hint: "Помощник отправляет не больше 5 сообщений в минуту и держит паузу 8–25 секунд между сообщениями — как живой продавец. Скоро слот освободится, повторите отправку.",
+    }, 429, cors);
+  }
+
+  // Отправка в Авито (кабинет выбирается флагом second, по умолчанию основной —
+  // оттуда avito-sync импортирует чаты, avito_chat_id совместим).
+  const userId = await resolveUserId(ctx.token, ctx.key, fallbackUserId);
+  const { avitoMessageId } = await postMessage(ctx.token, userId, avitoChatId, text);
+
+  // Запись в messages с дедупликацией по avito_message_id (пункт 6.4).
+  let messageId: string | null = null;
+  let duplicate = false;
+  if (localChatId) {
+    const { data: saved, error: insErr } = await supabase
+      .from("messages")
+      .insert({
+        chat_id: localChatId,
+        role: "seller",
+        text,
+        status: "sent",
+        ...(avitoMessageId ? { avito_message_id: avitoMessageId } : {}),
+      })
+      .select("id").maybeSingle();
+    if (insErr) {
+      // 23505 — уникальный avito_message_id: сообщение уже записано (дубль).
+      if ((insErr as { code?: string }).code === "23505") {
+        duplicate = true;
+        const { data: existing } = await supabase
+          .from("messages").select("id").eq("avito_message_id", avitoMessageId).maybeSingle();
+        messageId = existing?.id ?? null;
+      } else {
+        throw new Error(insErr.message);
+      }
+    } else {
+      messageId = saved?.id ?? null;
+      await supabase.from("chats").update({ needs_attention: false, updated_at: new Date().toISOString() }).eq("id", localChatId);
+    }
+  }
+
+  return jsonResponse({
+    data: { sent: true, avitoMessageId, messageId, duplicate },
+  }, 200, cors);
+}
+
+async function dispatch(ctx: { token: string; key: string }, body: Body, fallbackUserId: string, supabase: SupabaseClient): Promise<unknown> {
   const { token, key } = ctx;
   const second = body.second === true;
 
@@ -261,15 +425,6 @@ async function dispatch(ctx: { token: string; key: string }, body: Body, fallbac
     return { byItem: Object.fromEntries(stats.byItem), status: stats.status, hint: stats.hint, dateFrom: RU_DATE(new Date(Date.now() - 30 * 86400000)), dateTo: RU_DATE(new Date()) };
   }
 
-  if (body.action === "sendMessage") {
-    const userId = await resolveUserId(token, key, fallbackUserId);
-    const chatId = String(body.chatId ?? "");
-    const text = String(body.text ?? "");
-    if (!chatId) throw fail("Не указан идентификатор чата (chatId).");
-    if (!text) throw fail("Пустой текст сообщения.");
-    return await api(token, `/messenger/v1/accounts/${userId}/chats/${encodeURIComponent(chatId)}/messages/`, { method: "POST", body: JSON.stringify({ message: { text } }) });
-  }
-
   if (body.action === "searchQueries") return await api(token, `/analytics/v1/search_queries`);
 
   if (body.action === "setPrice") {
@@ -278,6 +433,21 @@ async function dispatch(ctx: { token: string; key: string }, body: Body, fallbac
     const price = Math.round(Number(body.price));
     if (!Number.isFinite(itemId) || itemId <= 0) throw fail("Не указан идентификатор объявления (itemId).");
     if (!Number.isFinite(price) || price <= 0) throw fail("Цена должна быть положительным числом.");
+
+    // Отдельный лимит на смену цены (пункт 6.3): 6/мин, интервал 3 с.
+    // Короткую паузу (≤5 с) ждём здесь, иначе HTTP 429 вызывающему коду.
+    let slot = await acquireSetPriceSlot(supabase);
+    if (!slot.allowed && slot.reason === "too_soon" && (slot.waitMs ?? 0) <= 5_000) {
+      await sleep(slot.waitMs ?? 0);
+      slot = await acquireSetPriceSlot(supabase);
+    }
+    if (!slot.allowed) {
+      throw fail("Лимит смены цены (6 в минуту) исчерпан — подождите немного и повторите.", {
+        httpStatus: 429,
+        hint: "Смена цены — отдельный лимит, чтобы частые правки не выглядели для Авито как автоматический бот.",
+      });
+    }
+
     return await api(token, `/core/v1/items/${itemId}/update_price`, { method: "POST", body: JSON.stringify({ price }) });
   }
 
@@ -301,21 +471,29 @@ async function dispatch(ctx: { token: string; key: string }, body: Body, fallbac
   throw fail("Неизвестное действие Авито");
 }
 
-function errorResponse(e: unknown): Response {
-  const err = e as AvitoFailure;
+function errorResponse(e: unknown, cors: Headers = {}): Response {
+  const err = e as AvitoFailure & { rateLimited?: boolean; retryAfterSec?: number };
   const payload: Record<string, unknown> = { error: err instanceof Error ? err.message : String(e) };
   if (err?.httpStatus) payload.httpStatus = err.httpStatus;
   if (err?.hint) payload.hint = err.hint;
   if (err?.endpoint) payload.endpoint = err.endpoint;
   if (err?.providerMessage) payload.providerMessage = err.providerMessage;
-  return jsonResponse(payload, 502);
+  if (err?.rateLimited) payload.rateLimited = true;
+  if (err?.retryAfterSec) payload.retry_after_s = err.retryAfterSec;
+  // HTTP-код ответа честен: 429 (лимит/тихие часы/перегрузка Авито) или 502 (сбой Авито).
+  const status = err?.httpStatus === 429 ? 429 : 502;
+  return jsonResponse(payload, status, cors);
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") return new Response(null, { status: 200, headers: corsHeaders });
+  // Preflight и строгий CORS (пункт 6.4): неизвестный origin → 403.
+  if (req.method === "OPTIONS") return corsPreflight(req);
+  const cors = resolveCors(req);
+  if (!cors.ok) return cors.response;
+  const corsHeaders = cors.ok ? cors.headers : {};
 
   const denied = accessError(req);
-  if (denied) return jsonResponse({ error: denied }, 401);
+  if (denied) return jsonResponse({ error: denied }, 401, corsHeaders);
 
   try {
     const body: Body = await req.json().catch(() => ({}));
@@ -329,25 +507,48 @@ Deno.serve(async (req: Request) => {
     if (!clientId || !clientSecret) {
       return jsonResponse({ error: second
         ? "Секреты второго кабинета не заданы: добавьте AVITO2_CLIENT_ID и AVITO2_CLIENT_SECRET в Supabase Secrets."
-        : "Секреты Авито не заданы: добавьте AVITO_CLIENT_ID и AVITO_CLIENT_SECRET в Supabase Secrets." }, 400);
+        : "Секреты Авито не заданы: добавьте AVITO_CLIENT_ID и AVITO_CLIENT_SECRET в Supabase Secrets." }, 400, corsHeaders);
+    }
+
+    // Клиент базы нужен действиям с лимитами и записью (sendMessage/setPrice).
+    const supabase = createClient(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    );
+
+    // sendMessage — особый поток ответов (429/404/дедупликация), обрабатываем отдельно.
+    if (body.action === "sendMessage") {
+      const ctx = { key, token: await getToken(key, clientId, clientSecret) };
+      try {
+        return await dispatchSendMessage(ctx, supabase, body, fallbackUserId, corsHeaders);
+      } catch (e) {
+        // Токен мог устареть или ключи сменили — сбрасываем кэш и пробуем один раз заново.
+        if ((e as AvitoFailure)?.httpStatus === 401) {
+          tokenCache.delete(key);
+          selfCache.delete(key);
+          const freshCtx = { key, token: await getToken(key, clientId, clientSecret, true) };
+          return await dispatchSendMessage(freshCtx, supabase, body, fallbackUserId, corsHeaders);
+        }
+        return errorResponse(e, corsHeaders);
+      }
     }
 
     const ctx = { key, token: await getToken(key, clientId, clientSecret) };
     try {
-      const data = await dispatch(ctx, body, fallbackUserId);
-      return jsonResponse({ data });
+      const data = await dispatch(ctx, body, fallbackUserId, supabase);
+      return jsonResponse({ data }, 200, corsHeaders);
     } catch (e) {
       // Токен мог устареть или ключи сменили — сбрасываем кэш и пробуем один раз заново.
       if ((e as AvitoFailure)?.httpStatus === 401) {
         tokenCache.delete(key);
         selfCache.delete(key);
         const freshCtx = { key, token: await getToken(key, clientId, clientSecret, true) };
-        const data = await dispatch(freshCtx, body, fallbackUserId);
-        return jsonResponse({ data });
+        const data = await dispatch(freshCtx, body, fallbackUserId, supabase);
+        return jsonResponse({ data }, 200, corsHeaders);
       }
       throw e;
     }
   } catch (error) {
-    return errorResponse(error);
+    return errorResponse(error, corsHeaders);
   }
 });

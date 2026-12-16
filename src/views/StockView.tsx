@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { Boxes, ClipboardCheck, Plus, ShoppingCart } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Boxes, ClipboardCheck, Loader2, Plus, ShoppingCart } from "lucide-react";
 import { supabase, type Product, type ProductVariant, type StockMovement } from "@/lib/db";
 import { Button, Card, EmptyState, Loading, PageHeader } from "@/components/ui";
 
@@ -29,6 +29,16 @@ function StockView() {
   const [loading, setLoading] = useState(true);
   const [selectedSize, setSelectedSize] = useState("M");
   const [cartCount, setCartCount] = useState(1);
+  // Операция по конкретному варианту (пункт 6.4): приход и ревизия
+  // привязываются к variant_id — остаток меняется именно у выбранного
+  // размера/цвета, а не у «первого попавшегося» варианта товара.
+  const [opVariantId, setOpVariantId] = useState("");
+  const [opQty, setOpQty] = useState("1");
+  const [opType, setOpType] = useState<"arrival" | "audit">("arrival");
+  const [opBusy, setOpBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+
   const load = useCallback(async () => {
     setLoading(true);
     const [v, p, m] = await Promise.all([
@@ -40,12 +50,106 @@ function StockView() {
     setLoading(false);
   }, []);
   useEffect(() => { load(); }, [load]);
-  async function arrival() { const product = products[0]; if (!product) return; await supabase.from("stock_movements").insert({ product_id: product.id, variant_name: "Приход", qty: 1, type: "arrival", diff: 1 }); load(); }
-  async function audit() { const product = products[0]; if (!product) return; await supabase.from("stock_movements").insert({ product_id: product.id, variant_name: "Ревизия", qty: 0, type: "audit", diff: 0 }); load(); }
+
+  const productById = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
+  const variantById = useMemo(() => new Map(variants.map((v) => [v.id, v])), [variants]);
+
+  /** Приход/ревизия по выбранному варианту: движение склада с variant_id. */
+  async function applyOperation() {
+    setError(""); setNotice("");
+    const variant = variantById.get(opVariantId);
+    const qty = Number(opQty.replace(",", "."));
+    if (!variant) { setError("Выберите товар и вариант (размер/цвет) — операция привязывается к конкретному варианту."); return; }
+    if (!Number.isFinite(qty) || qty < 0 || (opType === "arrival" && qty <= 0)) {
+      setError(opType === "arrival" ? "Количество должно быть больше нуля." : "Укажите фактический остаток (0 и больше).");
+      return;
+    }
+    setOpBusy(true);
+    try {
+      const product = productById.get(variant.product_id);
+      const label = `${product?.name ?? "Товар"} · ${variant.size || "—"} / ${variant.color || "—"}`;
+      if (opType === "arrival") {
+        // Приход: +qty к остатку варианта, движение type 'arrival' (diff = +qty).
+        const { error: upErr } = await supabase
+          .from("product_variants").update({ quantity: variant.quantity + qty }).eq("id", variant.id);
+        if (upErr) throw upErr;
+        const { error: mvErr } = await supabase.from("stock_movements").insert({
+          product_id: variant.product_id,
+          variant_id: variant.id,
+          variant_name: `Приход: ${label}`,
+          qty,
+          type: "arrival",
+          diff: qty,
+        });
+        if (mvErr) throw mvErr;
+        setNotice(`Приход +${qty} шт. записан для «${label}» — остаток стал ${variant.quantity + qty} шт.`);
+      } else {
+        // Ревизия: факт = qty; расхождение пишем движением 'audit', остаток = факт.
+        const diff = qty - variant.quantity;
+        const { error: upErr } = await supabase
+          .from("product_variants").update({ quantity: qty }).eq("id", variant.id);
+        if (upErr) throw upErr;
+        const { error: mvErr } = await supabase.from("stock_movements").insert({
+          product_id: variant.product_id,
+          variant_id: variant.id,
+          variant_name: `Ревизия: ${label}`,
+          qty,
+          type: "audit",
+          diff,
+        });
+        if (mvErr) throw mvErr;
+        setNotice(`Ревизия «${label}»: было ${variant.quantity} шт., стало ${qty} шт. (расхождение ${diff > 0 ? `+${diff}` : diff}).`);
+      }
+      setOpQty(opType === "arrival" ? "1" : "");
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось записать операцию");
+    } finally {
+      setOpBusy(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
-      <PageHeader title="Склад" subtitle="Остатки по вариантам товаров, приход, ревизия и продажи. Завершённый заказ списывает 1 шт. автоматически — запись «Продажа» видна ниже." actions={<><Button variant="secondary" onClick={arrival}><Plus className="w-4 h-4 inline mr-2" />Приход</Button><Button variant="primary" onClick={audit}><ClipboardCheck className="w-4 h-4 inline mr-2" />Ревизия</Button></>} />
-      {loading ? <Loading /> : variants.length ? <Card className="overflow-x-auto p-0"><table className="w-full text-sm"><thead><tr className="text-left text-xs uppercase tracking-wide text-[#8E8E93] border-b border-[#2C2C2E]"><th className="p-4">Товар</th><th className="p-4">Размер</th><th className="p-4">Цвет</th><th className="p-4">Остаток</th><th className="p-4">Цена</th></tr></thead><tbody>{variants.map((variant) => <tr key={variant.id} className="border-b border-[#2C2C2E]"><td className="p-4">{products.find((p) => p.id === variant.product_id)?.name ?? "—"}</td><td className="p-4">{variant.size || "—"}</td><td className="p-4">{variant.color || "—"}</td><td className={`p-4 font-semibold ${variant.quantity === 0 ? "text-[#FF3B30]" : "text-[#00D26A]"}`}>{variant.quantity} шт.</td><td className="p-4">{variant.price ?? "—"} ₽</td></tr>)}</tbody></table></Card> : <EmptyState icon={<Boxes className="w-10 h-10" />} text="Добавьте варианты размеров и расцветок в разделе «Работа с объявлениями»." />}
+      <PageHeader title="Склад" subtitle="Остатки по вариантам товаров, приход, ревизия и продажи. Завершённый заказ списывает 1 шт. автоматически — запись «Продажа» видна ниже." />
+      {loading ? <Loading /> : variants.length ? <Card className="overflow-x-auto p-0"><table className="w-full text-sm"><thead><tr className="text-left text-xs uppercase tracking-wide text-[#8E8E93] border-b border-[#2C2C2E]"><th className="p-4">Товар</th><th className="p-4">Размер</th><th className="p-4">Цвет</th><th className="p-4">Остаток</th><th className="p-4">Цена</th></tr></thead><tbody>{variants.map((variant) => <tr key={variant.id} className="border-b border-[#2C2C2E]"><td className="p-4">{productById.get(variant.product_id)?.name ?? "—"}</td><td className="p-4">{variant.size || "—"}</td><td className="p-4">{variant.color || "—"}</td><td className={`p-4 font-semibold ${variant.quantity === 0 ? "text-[#FF3B30]" : "text-[#00D26A]"}`}>{variant.quantity} шт.</td><td className="p-4">{variant.price ?? "—"} ₽</td></tr>)}</tbody></table></Card> : <EmptyState icon={<Boxes className="w-10 h-10" />} text="Добавьте варианты размеров и расцветок в разделе «Работа с объявлениями»." />}
+
+      <Card>
+        <h3 className="font-medium">Операция по варианту</h3>
+        <p className="text-xs text-[#8E8E93] mt-1">
+          Приход добавляет количество к остатку выбранного размера/цвета; ревизия ставит остаток по факту и пишет расхождение. Каждая операция привязана к варианту (variant_id) — это виден раздел «Возвраты» и автосписание заказов.
+        </p>
+        <div className="mt-4 flex flex-wrap items-center gap-3">
+          <div className="flex gap-2">
+            <button type="button" onClick={() => { setOpType("arrival"); setOpQty("1"); }}
+              className={`px-4 py-2 rounded-full text-sm transition-colors ${opType === "arrival" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
+              <Plus className="w-4 h-4 inline mr-1" />Приход
+            </button>
+            <button type="button" onClick={() => { setOpType("audit"); setOpQty(""); }}
+              className={`px-4 py-2 rounded-full text-sm transition-colors ${opType === "audit" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
+              <ClipboardCheck className="w-4 h-4 inline mr-1" />Ревизия
+            </button>
+          </div>
+          <select value={opVariantId} onChange={(e) => setOpVariantId(e.target.value)} className="field flex-1 min-w-52">
+            <option value="">Товар и вариант (размер / цвет)…</option>
+            {variants.map((variant) => (
+              <option key={variant.id} value={variant.id}>
+                {productById.get(variant.product_id)?.name ?? "Товар"} · {variant.size || "—"} / {variant.color || "—"} · {variant.quantity} шт
+              </option>
+            ))}
+          </select>
+          <input value={opQty} onChange={(e) => setOpQty(e.target.value)} inputMode="numeric"
+            placeholder={opType === "arrival" ? "Сколько пришло, шт." : "Факт. остаток, шт."}
+            className="field w-44" />
+          <Button variant="primary" onClick={() => void applyOperation()} disabled={opBusy}>
+            {opBusy ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : null}
+            {opType === "arrival" ? "Записать приход" : "Записать ревизию"}
+          </Button>
+        </div>
+        {notice && <p className="rounded-xl bg-[#0F2B1D] border border-[#1E4D35] text-[#00D26A] text-sm p-3 mt-3">{notice}</p>}
+        {error && <p className="rounded-xl bg-[#3A1C1C] text-[#FF6B5E] text-sm p-3 mt-3">{error}</p>}
+      </Card>
+
       <Card>
         <h3 className="font-medium">Быстрый заказ по размеру</h3>
         <p className="text-xs text-[#8E8E93] mt-1">Буква — размер, цифра под ней — размер/рост (90/100/110), без цены. Цена — в таблице выше. Добавьте в корзину кнопкой-счётчиком.</p>

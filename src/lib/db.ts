@@ -17,20 +17,27 @@ export type ProductVariant = { id: string; product_id: string; size: string; col
 // миграция 20261215130000_knowledge_source.sql; до её применения поле undefined.
 export type KnowledgeItem = { id: string; product_id: string | null; question: string; answer: string; source?: "manual" | "chat"; created_at: string };
 export type Chat = { id: string; product_id: string | null; buyer_name: string; status: "active" | "lead" | "closed"; avito_chat_id: string | null; needs_attention: boolean; created_at: string; updated_at: string };
-export type Message = { id: string; chat_id: string; role: "buyer" | "assistant" | "seller"; text: string; confidence: number | null; created_at: string };
+// status/avito_message_id — этап 1 (миграция 20261216100000): 'draft' — черновик,
+// 'pending' — в момент отправки, 'sent' — ушло в Авито (avito_message_id
+// присвоен Авито, уникален — дубликаты исключены), 'failed' — сбой отправки.
+// До применения миграции поля undefined — интерфейс их просто не показывает.
+export type Message = { id: string; chat_id: string; role: "buyer" | "assistant" | "seller"; text: string; confidence: number | null; created_at: string; status?: "draft" | "pending" | "sent" | "failed"; avito_message_id?: string | null };
 export type Lead = { id: string; chat_id: string | null; product_id: string | null; buyer_name: string; contact: string; summary: string; variant_info: string; status: "new" | "accepted" | "declined"; created_at: string };
 export type ReplyTemplate = { id: string; title: string; body: string; created_at: string };
 // stock_deducted: true — по заказу уже списана 1 шт. со склада (триггер
 // orders_auto_deduct_stock из миграции 20261215140000). Ставится автоматически
 // при переводе заказа в completed; до применения миграции поле undefined.
-export type Order = { id: string; external_id: string; buyer_name: string; item_title: string; amount: number; status: "new" | "completed" | "cancelled"; source: "manual" | "avito"; stock_deducted?: boolean; created_at: string };
-export type ReturnRow = { id: string; order_ref: string; buyer_name: string; reason: string; amount: number; status: "received" | "processed"; created_at: string };
+export type Order = { id: string; external_id: string; buyer_name: string; item_title: string; amount: number; status: "new" | "completed" | "cancelled"; source: "manual" | "avito"; stock_deducted?: boolean; variant_id?: string | null; created_at: string };
+// variant_id — этап 1 (6.4): возврат привязан к конкретному варианту (размер/цвет),
+// «Вернуть на склад» увеличивает остаток именно этого варианта. До миграции — undefined.
+export type ReturnRow = { id: string; order_ref: string; buyer_name: string; reason: string; amount: number; status: "received" | "processed"; variant_id?: string | null; created_at: string };
 export type ReviewRow = { id: string; buyer_name: string; order_ref: string; review_text: string; status: "draft" | "sent"; created_at: string };
 export type WaitlistRow = { id: string; name: string; contact: string; product_id: string | null; desired: string; note: string; status: "waiting" | "notified" | "done"; created_at: string };
 // type: 'arrival' — приход, 'audit' — ревизия, 'sale' — продажа по завершённому
 // заказу (авто-списание, diff = -1), 'writeoff' — списание брака/порчи
 // (зарезервировано, вставок пока нет).
-export type StockMovement = { id: string; product_id: string | null; variant_name: string; qty: number; type: "arrival" | "audit" | "sale" | "writeoff"; diff: number; created_at: string };
+// variant_id — этап 1 (6.4): движение привязано к варианту товара (размер/цвет).
+export type StockMovement = { id: string; product_id: string | null; variant_id?: string | null; variant_name: string; qty: number; type: "arrival" | "audit" | "sale" | "writeoff"; diff: number; created_at: string };
 
 // ИИ-ключи (таблица ai_keys, до 10 записей). api_key с сервера НЕ приходит
 // никогда — вместо него маска «••••1234» в поле key_mask. Чтение/запись только

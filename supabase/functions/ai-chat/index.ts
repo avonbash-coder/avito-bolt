@@ -1,35 +1,58 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
 import { callLlmChain, DEFAULT_BASE_URL, DEFAULT_MODEL } from "../_shared/keys.ts";
+import { corsPreflight, resolveCors } from "../_shared/cors.ts";
+import { aiDailyTokenLimit, aiTokenQuota, inQuietHours, quietHoursRetryAfterSec, waitForMessageSlot } from "../_shared/rate-limit.ts";
+import { getAvitoToken, getAvitoUserId, sendAvitoMessage } from "../_shared/avito.ts";
 
 /*
  * ai-chat — приём сообщений покупателя, ответ ИИ, лиды и эскалации.
  * Режим hub (body.hub = true) — вопросы продавца во вкладке «ИИ» (чат с Z.ai):
- * тот же chatId/messages (история сохраняется), но без лидов, эскалаций и
- * изменений needs_attention (системный чат не должен зажигать бейдж «Чатов»).
+ * тот же chatId/messages (история сохраняется), но без лидов, эскалаций,
+ * валидации и отправки в Авито.
  *
  * СЕКРЕТЫ (задаются в Supabase Dashboard → Edge Functions → Secrets):
  *   APP_SHARED_SECRET — общий секрет приложения (проверяется заголовок X-App-Secret)
  *   AI_API_KEY        — резервный ключ нейросети (Z.ai / другой провайдер)
- *   SITE_ORIGIN       — (необязательно) адрес сайта для строгого CORS
+ *   SITE_ORIGIN       — адрес сайта для строгого CORS (этап 1)
+ *   AVITO_CLIENT_ID / AVITO_CLIENT_SECRET / AVITO_USER_ID — основной кабинет
+ *                      Авито: из него avito-sync тянет чаты, сюда же уходит
+ *                      отправка ответов ИИ (avito_chat_id совместим).
  *
- * Ключи ИИ: сначала активные записи таблицы ai_keys (до 10 вариантов,
- * автопереключение по priority при 1113/1302/1305/5xx), резерв — AI_API_KEY
- * из Secrets с Base URL/моделью из таблицы settings. Ключи нигде не логируются.
+ * ЭТАП 1:
+ *   - POST { action: "autopilot", enabled?: boolean } — тумблер автопилота
+ *     (settings.autopilot_enabled): отправлять ли ответы ИИ покупателям в
+ *     Авито автоматически. Без enabled — вернуть текущее значение (6.3).
+ *   - Квота токенов ИИ в день (rpc_ai_token_quota, оценка: символы/4),
+ *     исчерпана → HTTP 429 (6.3).
+ *   - Пост-валидация ответа ИИ (6.2):
+ *       • стоп-слова (скидка/гарантия/возврат/обмен/купон…) — ответ НЕ
+ *         отправляется, сохраняется черновиком, needs_attention = true;
+ *       • числа/цены/сроки, которых нет в данных (товар, варианты, база
+ *         знаний, переписка) — ответ заменяется безопасным «ответим позже»,
+ *         покупателю уходит только безопасный текст;
+ *       • метка уверенности: 0.4 — требуется правка продавца, 0.9 —
+ *         проверено, можно отправлять.
+ *   - Реальная отправка в Авито (/messenger/v1) с записью avito_message_id,
+ *     status='sent', дедупликацией, лимитами 5/мин + джиттер 8–25 с и
+ *     тихими часами 23:00–08:00 (6.1/6.3).
  *
  * Ошибки провайдера возвращаются структурированно:
  *   { error, httpStatus, providerCode, providerMessage, model, endpoint, hint, retried }
  */
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": Deno.env.get("SITE_ORIGIN") ?? "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey, X-App-Secret",
-};
+/** Безопасный ответ при необоснованных цифрах: цифры убираем из отправки (6.2). */
+const SAFE_LATER_REPLY = "Спасибо за вопрос! Уточню детали у продавца и вернусь с ответом чуть позже в этом же чате.";
 
-function jsonResponse(payload: unknown, status = 200) {
+/** Стоп-слова в ответе ИИ: обещания, которые продавец не разрешал (6.2). */
+const REPLY_STOPWORDS = ["скидк", "гаранти", "возврат", "обмен", "купон", "промокод", "бонус", "торг"];
+
+type Headers = Record<string, string>;
+
+function jsonResponse(payload: unknown, status = 200, cors: Headers = {}) {
   return new Response(JSON.stringify(payload), {
-    status, headers: { ...corsHeaders, "Content-Type": "application/json" },
+    status,
+    headers: { ...cors, "Content-Type": "application/json", "Vary": "Origin" },
   });
 }
 
@@ -44,28 +67,103 @@ function accessError(req: Request): string | null {
 
 type Msg = { role: "system" | "user" | "assistant"; content: string };
 
-Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { status: 200, headers: corsHeaders });
+/** Что стало с ответом ИИ после валидации и попытки отправки. */
+type SendStatus =
+  | "sent"          // ушло покупателю в Авито (avito_message_id записан)
+  | "local"         // тестовый чат без привязки к Авито — только в базу
+  | "draft"         // автопилот выключен: черновик ждёт продавца
+  | "blocked"       // стоп-слово в ответе — отправка остановлена (6.2)
+  | "quiet_hours"   // тихие часы 23:00–08:00 (6.3)
+  | "rate_limited"  // лимит 5/мин или интервал 8–25 с — черновик сохранён (6.3)
+  | "failed"        // Авито не приняло сообщение — черновик помечен ошибкой
+  | "skipped";      // режим hub (чат продавца с Z.ai)
+
+/* ============ Пост-валидация ответа ИИ (пункт 6.2) ============ */
+
+/** Все числа текста: десятичные «1,5»/«1.5», целые и «1 500» (склеенное 1500). */
+function extractNumbers(text: string): Set<number> {
+  const out = new Set<number>();
+  if (!text) return out;
+  const unified = text.replace(/(\d),(\d)/g, "$1.$2");
+  for (const m of unified.matchAll(/(\d{1,3}) (\d{3})\b/g)) {
+    out.add(Number(m[1]) * 1000 + Number(m[2]));
   }
+  for (const m of unified.matchAll(/\d+(?:\.\d+)?/g)) {
+    out.add(Number(m[0]));
+  }
+  return out;
+}
+
+/**
+ * Числа ответа, которых нет в данных (товар, варианты, база знаний,
+ * переписка). Пара «1 500» считается обоснованной, если обосновано
+ * склеенное 1500 — тогда её части тоже не считаются выдумкой.
+ */
+function ungroundedNumbers(reply: string, allowed: Set<number>): number[] {
+  const allowedPlus = new Set(allowed);
+  const unified = reply.replace(/(\d),(\d)/g, "$1.$2");
+  for (const m of unified.matchAll(/(\d{1,3}) (\d{3})\b/g)) {
+    const glued = Number(m[1]) * 1000 + Number(m[2]);
+    if (allowedPlus.has(glued)) {
+      allowedPlus.add(Number(m[1]));
+      allowedPlus.add(Number(m[2]));
+    }
+  }
+  const bad: number[] = [];
+  const seen = new Set<number>();
+  for (const m of unified.matchAll(/\d+(?:\.\d+)?/g)) {
+    const n = Number(m[0]);
+    if (seen.has(n)) continue;
+    seen.add(n);
+    if (!allowedPlus.has(n)) bad.push(n);
+  }
+  return bad;
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") return corsPreflight(req);
+  const cors = resolveCors(req);
+  if (!cors.ok) return cors.response;
+  const corsHeaders = cors.ok ? cors.headers : {};
 
   const denied = accessError(req);
-  if (denied) return jsonResponse({ error: denied }, 401);
+  if (denied) return jsonResponse({ error: denied }, 401, corsHeaders);
 
   try {
     const body = await req.json().catch(() => null);
+    const supabase = createClient(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    );
+
+    // ============ Тумблер автопилота (пункт 6.3) ============
+    // POST { action: "autopilot" } → текущее значение;
+    // POST { action: "autopilot", enabled: boolean } → записать и вернуть.
+    if (body?.action === "autopilot") {
+      const enabled = typeof body.enabled === "boolean" ? body.enabled : null;
+      if (enabled === null) {
+        const { data } = await supabase
+          .from("settings").select("autopilot_enabled").eq("id", 1).maybeSingle();
+        return jsonResponse({ autopilot: data?.autopilot_enabled ?? true }, 200, corsHeaders);
+      }
+      const { data, error } = await supabase
+        .from("settings").update({ autopilot_enabled: enabled }).eq("id", 1)
+        .select("autopilot_enabled").maybeSingle();
+      if (error) {
+        return jsonResponse({
+          error: `Не удалось сохранить автопилот: примените SQL-миграцию 20261216100000_stage1_safety.sql (${error.message}).`,
+        }, 500, corsHeaders);
+      }
+      return jsonResponse({ autopilot: data?.autopilot_enabled ?? enabled }, 200, corsHeaders);
+    }
+
     const chatId = body?.chatId;
     const message = body?.message;
     // hub: true — вопрос продавца во вкладке «ИИ», а не сообщение покупателя
     const hub = body?.hub === true;
     if (!chatId || typeof message !== "string" || !message.trim()) {
-      return jsonResponse({ error: "Нужны chatId и message" }, 400);
+      return jsonResponse({ error: "Нужны chatId и message" }, 400, corsHeaders);
     }
-
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
 
     // Save buyer message
     const { error: msgErr } = await supabase.from("messages").insert({
@@ -75,9 +173,9 @@ Deno.serve(async (req: Request) => {
 
     // Load chat
     const { data: chat, error: chatErr } = await supabase
-      .from("chats").select("id, product_id, buyer_name, status").eq("id", chatId).maybeSingle();
+      .from("chats").select("id, product_id, buyer_name, status, avito_chat_id").eq("id", chatId).maybeSingle();
     if (chatErr) throw new Error(chatErr.message);
-    if (!chat) return jsonResponse({ error: "Чат не найден" }, 404);
+    if (!chat) return jsonResponse({ error: "Чат не найден" }, 404, corsHeaders);
 
     // Несекретные настройки ИИ из таблицы settings (резерв для варианта из Secrets)
     const { data: settings } = await supabase
@@ -127,7 +225,7 @@ Deno.serve(async (req: Request) => {
       ? [
           "Ты — встроенный ИИ-ассистент продавца на Авито (вкладка «ИИ» приложения).",
           "Помогаешь продавцу: улучшаешь описания и заголовки, советуешь, как быстрее продать, делаешь аудит аккаунта по переданным метрикам, подбираешь стратегию продвижения, разбираешь воронку объявлений (показы → контакты).",
-          "Отвечай на русском. Структурируй ответ: короткий вывод, разделы с подзаголовками, таблицы текстом (колонки через « | ») там, где это уместно.",
+          "Отвечай на русском. Структурируй ответ: короткий вывод, разделы с подсказками, таблицы текстом (колонки через « | ») там, где это уместно.",
           "Опирайся только на данные, которые продавец передал в сообщении или которые видны в истории разговора. Если данных не хватает — честно попроси их, не выдумывай цифры.",
           settings?.system_prompt ? `Предпочитаемый стиль общения продавца: ${settings.system_prompt}` : "",
         ].filter(Boolean).join("\n")
@@ -147,6 +245,20 @@ Deno.serve(async (req: Request) => {
       })),
     ];
 
+    // ============ Дневная квота токенов ИИ (пункт 6.3) ============
+    // Проверяется ДО генерации: без квоты не тратим ни один токен.
+    const promptChars = JSON.stringify(llmMessages).length;
+    const estimateTokens = Math.ceil(promptChars / 4) + 400; // + запас на ответ
+    const quota = await aiTokenQuota(supabase, estimateTokens, false);
+    if (!quota.allowed) {
+      return jsonResponse({
+        error: `Дневная квота токенов ИИ исчерпана (использовано ${quota.used ?? 0} из ${aiDailyTokenLimit()}). Квота — скользящая, восстановится в течение 24 часов. Сообщение покупателя сохранено, ответ будет после снятия лимита.`,
+        httpStatus: 429,
+        tokenQuota: true,
+        hint: "Квота защищает от неконтролируемого расхода ключей. Управляйте ею через переменную AI_DAILY_TOKEN_LIMIT в Supabase Secrets.",
+      }, 429, corsHeaders);
+    }
+
     const llm = await callLlmChain(supabase, {
       fallbackBaseUrl,
       fallbackModel,
@@ -154,34 +266,154 @@ Deno.serve(async (req: Request) => {
     });
     const reply = llm.content;
 
-    const { data: saved, error: saveErr } = await supabase
-      .from("messages").insert({ chat_id: chatId, role: "assistant", text: reply }).select().maybeSingle();
-    if (saveErr) throw new Error(saveErr.message);
+    // Фактический расход (оценка символы/4) — записываем в квоту.
+    await aiTokenQuota(supabase, Math.ceil((promptChars + reply.length) / 4), true)
+      .catch(() => undefined);
 
-    // Лиды, эскалации и needs_attention — только для диалогов с покупателями.
-    // В режиме hub (чат продавца с Z.ai) их не создаём: системный чат не должен
-    // зажигать бейдж «Чатов» или попадать в заявки.
+    /* ============ Пост-валидация ответа (пункт 6.2) ============ */
+    let replyText = reply;
+    let verdict: "ok" | "numbers" | "stopword" = "ok";
+    if (!hub) {
+      const lowerReply = reply.toLowerCase();
+      const stopwordHit = REPLY_STOPWORDS.some((w) => lowerReply.includes(w));
+      if (stopwordHit) {
+        verdict = "stopword"; // обещание, которое продавец не разрешал — не отправляем
+      } else {
+        // Числа/цены/сроки могут приходить ТОЛЬКО из базы: товар, варианты,
+        // база знаний и уже состоявшаяся переписка (это тоже строки базы).
+        const allowedNumbers = extractNumbers(
+          [productBlock, knowledgeBlock, message, ...(history ?? []).map((m: { text: string }) => m.text)].join("\n"),
+        );
+        const bad = ungroundedNumbers(reply, allowedNumbers);
+        if (bad.length) {
+          verdict = "numbers"; // выдуманная цифра — покупателю уходит безопасный текст
+          replyText = SAFE_LATER_REPLY;
+        }
+      }
+    }
+
+    // ============ Сохранение ответа + отправка (пункты 6.1/6.3) ============
+    async function insertAssistantRow(fields: {
+      status: string;
+      confidence: number | null;
+      avitoMessageId?: string | null;
+    }): Promise<string | null> {
+      const { data: saved, error: saveErr } = await supabase
+        .from("messages").insert({
+          chat_id: chatId,
+          role: "assistant",
+          text: replyText,
+          status: fields.status,
+          confidence: fields.confidence,
+          ...(fields.avitoMessageId ? { avito_message_id: fields.avitoMessageId } : {}),
+        }).select("id").maybeSingle();
+      if (saveErr) {
+        // 23505 — дедупликация по avito_message_id: сообщение уже записано.
+        if ((saveErr as { code?: string }).code === "23505" && fields.avitoMessageId) {
+          const { data: existing } = await supabase
+            .from("messages").select("id").eq("avito_message_id", fields.avitoMessageId).maybeSingle();
+          return existing?.id ?? null;
+        }
+        throw new Error(saveErr.message);
+      }
+      return saved?.id ?? null;
+    }
+
+    // Лиды, эскалации, отправка и needs_attention — только для диалогов
+    // с покупателями. В режиме hub их не создаём.
     let leadCreated = false;
     let confidence: number | null = null;
     let escalated = false;
+    let sendStatus: SendStatus = "skipped";
+    let sent = false;
+    let avitoMessageId: string | null = null;
+    let responseStatus = 200;
+    let sendError: string | null = null;
+    let needsAttention: boolean | null = null;
+
     if (!hub) {
-      // Эскалация: триггер-слова (брак/возврат/жалоба/скидка…) ИЛИ низкая
-      // уверенность — ответ не на что опереться (нет ни базы знаний, ни
-      // данных о товаре). Тогда needs_attention=true и флаг уходит на фронт.
+      // Эскалация по словам покупателя — как раньше.
       const escalWords = ["брак", "жалоб", "возврат", "скидк", "дешевле", "торг"];
       const lowerMsg = message.toLowerCase();
       const triggerEsc = escalWords.some((w) => lowerMsg.includes(w));
       const noGrounding = !knowledgeBlock.trim() && !productBlock.trim();
-      escalated = triggerEsc || noGrounding;
-      confidence = triggerEsc ? 0.4 : noGrounding ? 0.5 : 0.9;
 
-      if (escalated) {
-        await supabase.from("messages").update({ confidence }).eq("id", saved?.id);
-        await supabase.from("chats").update({ needs_attention: true }).eq("id", chatId);
+      // Уверенность (пункт 6.2): 0.4 — правка продавца обязательна,
+      // 0.5 — ответу не на что опереться, 0.9 — проверено и отправлено.
+      confidence = verdict !== "ok" ? 0.4 : triggerEsc ? 0.4 : noGrounding ? 0.5 : 0.9;
+      escalated = triggerEsc || noGrounding || verdict !== "ok";
+      needsAttention = escalated;
+
+      let messageId: string | null = null;
+
+      if (!chat.avito_chat_id) {
+        // Локальный тестовый чат: ответ только в базу, в Авито не идёт.
+        sendStatus = "local";
+        messageId = await insertAssistantRow({ status: "draft", confidence });
+        needsAttention = escalated; // как раньше: бейдж только при эскалации
+      } else if (verdict === "stopword") {
+        // Стоп-слово: отправка остановлена, черновик ждёт продавца (6.2).
+        sendStatus = "blocked";
+        messageId = await insertAssistantRow({ status: "draft", confidence });
+        sendError = "Ответ ИИ содержал обещание (скидка/гарантия/возврат…), которое вы не разрешали. Отправка остановлена: проверьте черновик и ответьте вручную.";
       } else {
-        // Ответ отправлен — диалог больше не «требует ответа»:
-        // бейдж непрочитанных в нижней навигации погаснет сам.
-        await supabase.from("chats").update({ needs_attention: false }).eq("id", chatId);
+        // Автопилот: выключен → черновик; тихие часы → черновик до утра.
+        const { data: autopilotRow } = await supabase
+          .from("settings").select("autopilot_enabled").eq("id", 1).maybeSingle();
+        const autopilot = autopilotRow?.autopilot_enabled ?? true;
+
+        if (!autopilot) {
+          sendStatus = "draft";
+          messageId = await insertAssistantRow({ status: "draft", confidence });
+          sendError = "Автопилот выключен: ответ ИИ сохранён черновиком и не ушёл покупателю. Перечитайте и отправьте вручную.";
+          needsAttention = true;
+          escalated = true;
+        } else if (inQuietHours()) {
+          sendStatus = "quiet_hours";
+          messageId = await insertAssistantRow({ status: "draft", confidence });
+          sendError = "Тихие часы (23:00–08:00): ответ ИИ сохранён черновиком и уйдёт после вашего взгляда утром.";
+          needsAttention = true;
+          escalated = true;
+        } else {
+          // Лимит 5/мин + интервал 8–25 с (джиттер). Ждём до 15 с (вместе с
+          // генерацией ответа экономим лимит времени функции), иначе черновик.
+          const slot = await waitForMessageSlot(supabase, 15_000);
+          if (!slot.ok) {
+            sendStatus = "rate_limited";
+            messageId = await insertAssistantRow({ status: "draft", confidence });
+            sendError = slot.decision.reason === "rate_limit"
+              ? "Лимит отправки сообщений (5 в минуту) исчерпан: ответ ИИ сохранён черновиком — отправьте его вручную через минуту."
+              : "Пауза между сообщениями (8–25 с) ещё не прошла: ответ ИИ сохранён черновиком — отправьте его вручную.";
+            responseStatus = 429;
+            needsAttention = true;
+            escalated = true;
+          } else {
+            try {
+              const avitoToken = await getAvitoToken();
+              const userId = await getAvitoUserId(avitoToken);
+              const sendResult = await sendAvitoMessage(avitoToken, userId, chat.avito_chat_id, replyText);
+              avitoMessageId = sendResult.avitoMessageId;
+              sendStatus = "sent";
+              sent = true;
+              messageId = await insertAssistantRow({
+                status: "sent",
+                confidence,
+                avitoMessageId: avitoMessageId ?? null,
+              });
+              // Ответ ушёл покупателю: если цифры были необоснованными —
+              // покупатель получил безопасный текст, продавец должен
+              // ответить по существу сам (verdict='numbers').
+              if (verdict === "numbers") needsAttention = true;
+              else needsAttention = triggerEsc ? true : false;
+            } catch (e) {
+              sendStatus = "failed";
+              messageId = await insertAssistantRow({ status: "failed", confidence });
+              sendError = `Ответ ИИ не ушёл в Авито: ${e instanceof Error ? e.message : "ошибка отправки"}. Сохранён черновиком — отправьте вручную.`;
+              needsAttention = true;
+              escalated = true;
+            }
+          }
+        }
       }
 
       // Simple lead heuristic: buyer expressed buying intent on a recent message
@@ -196,20 +428,53 @@ Deno.serve(async (req: Request) => {
             chat_id: chatId,
             product_id: chat.product_id,
             buyer_name: chat.buyer_name,
-            summary: `Запрос покупателя: «${message.trim()}». Ответ помощника: «${reply}»`,
+            summary: `Запрос покупателя: «${message.trim()}». Ответ помощника: «${replyText}»`,
             variant_info: "",
           });
           await supabase.from("chats").update({ status: "lead" }).eq("id", chatId);
           leadCreated = true;
         }
       }
+
+      // Итоговое состояние чата: бейдж «требует ответа» честный, время обновляется.
+      await supabase.from("chats").update({
+        ...(needsAttention !== null ? { needs_attention: needsAttention } : {}),
+        updated_at: new Date().toISOString(),
+      }).eq("id", chatId);
+      return jsonResponse({
+        ...(responseStatus === 429 && sendError ? { error: sendError, httpStatus: 429 } : {}),
+        reply: replyText,
+        replyOriginal: verdict === "numbers" ? reply : undefined,
+        messageId,
+        leadCreated,
+        confidence,
+        escalated,
+        sendStatus,
+        ...(sendStatus === "quiet_hours" ? { retry_after_s: quietHoursRetryAfterSec() } : {}),
+        sent,
+        avitoMessageId,
+        ...(sendError ? { sendError } : {}),
+      }, responseStatus, corsHeaders);
     }
+
+    // hub: черновик без валидации и отправки, как раньше.
+    const { data: saved, error: saveErr } = await supabase
+      .from("messages").insert({ chat_id: chatId, role: "assistant", text: reply }).select().maybeSingle();
+    if (saveErr) throw new Error(saveErr.message);
 
     await supabase.from("chats").update({ updated_at: new Date().toISOString() }).eq("id", chatId);
 
-    return jsonResponse({ reply, messageId: saved?.id, leadCreated, confidence, escalated });
+    return jsonResponse({
+      reply,
+      messageId: saved?.id,
+      leadCreated: false,
+      confidence: null,
+      escalated: false,
+      sendStatus: "skipped" as SendStatus,
+      sent: false,
+    });
   } catch (err) {
     const { status, body: payload } = llmErrorPayload(err);
-    return jsonResponse(payload, status);
+    return jsonResponse(payload, status, corsHeaders);
   }
 });

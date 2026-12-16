@@ -47,18 +47,59 @@ async function callFn<T>(name: string, body: unknown): Promise<T> {
   return data as T;
 }
 
-export function sendChatMessage(chatId: string, message: string) { return callFn<{ reply: string; messageId: string; leadCreated: boolean; confidence: number | null; escalated: boolean }>("ai-chat", { chatId, message }); }
+export function sendChatMessage(chatId: string, message: string) { return callFn<ChatReplyResult>("ai-chat", { chatId, message }); }
 /** Обучение ИИ из чата: пара «вопрос покупателя — ручной ответ продавца» пишется
  *  в knowledge_items ТОЛЬКО через Edge-функцию ai-tools (X-App-Secret);
  *  product_id берётся из чата на сервере, не из браузера. */
 export function saveKnowledge(chatId: string, question: string, answer: string) { return callFn<{ saved: boolean; id: string | null; product_id: string | null }>("ai-tools", { task: "saveKnowledge", chatId, question, answer }); }
 /** Вопрос продавца во вкладке «ИИ» (чат с Z.ai): тот же ai-chat в режиме hub — без лидов и эскалаций. */
 export function sendHubMessage(chatId: string, message: string) { return callFn<{ reply: string; messageId: string }>("ai-chat", { chatId, message, hub: true }); }
+
+/** Результат ai-chat для сообщения покупателя: что стало с ответом ИИ. */
+export type ChatReplyResult = {
+  reply: string;
+  replyOriginal?: string;
+  messageId: string | null;
+  leadCreated: boolean;
+  confidence: number | null;
+  escalated: boolean;
+  /** sent — ушло покупателю в Авито; local — тестовый чат; draft — автопилот
+   *  выключен; blocked — стоп-слово (6.2); quiet_hours / rate_limited —
+   *  лимиты этапа 1; failed — сбой Авито; skipped — режим вкладки «ИИ». */
+  sendStatus?: "sent" | "local" | "draft" | "blocked" | "quiet_hours" | "rate_limited" | "failed" | "skipped";
+  /** Только при sendStatus "quiet_hours": секунд до окончания тихих часов (6.3). */
+  retry_after_s?: number;
+  sent?: boolean;
+  avitoMessageId?: string | null;
+  sendError?: string;
+};
+
 export function askAnalytics(question: string) { return callFn<{ answer: string }>("ai-analytics", { question, mode: "analytics" }); }
 export function generateListing(productId: string, variantIds?: string[]) { return callFn<{ title: string; body: string }>("generate-listing", { productId, variantIds }); }
 export function syncAvito(chatId?: string) { return callFn<{ importedChats: number; importedMessages: number }>("avito-sync", { chatId }); }
 export function runAiTool(task: string, params: Record<string, unknown>) { return callFn<{ result: string; model?: string; endpoint?: string }>("ai-tools", { task, params }); }
 export function avitoApi<T = unknown>(action: string, payload: Record<string, unknown> = {}) { return callFn<{ data?: T; orders?: T }>("avito-api", { action, ...payload }); }
+
+/**
+ * Ручной ответ продавца покупателю (пункт 6.1): реальная отправка в Авито
+ * через Edge-функцию avito-api (action sendMessage). Сервер сам: проверяет
+ * тихие часы и лимиты (5/мин, интервал 8–25 с), отправляет сообщение методом
+ * /messenger/v1, записывает строку messages (role 'seller', avito_message_id,
+ * status 'sent') с дедупликацией и гасит needs_attention. При ошибке
+ * текст в поле ввода НЕ теряется — ChatView восстанавливает его.
+ */
+export function sendSellerMessage(chatId: string, message: string) {
+  return callFn<{ sent: boolean; local?: boolean; avitoMessageId?: string | null; messageId?: string | null; duplicate?: boolean }>(
+    "avito-api",
+    { action: "sendMessage", chatId, text: message },
+  );
+}
+
+/** Автопилот ИИ (пункт 6.3): текущее состояние тумблера (settings.autopilot_enabled). */
+export function getAutopilot() { return callFn<{ autopilot: boolean }>("ai-chat", { action: "autopilot" }); }
+
+/** Автопилот ИИ: включить/выключить автоматическую отправку ответов ИИ в Авито. */
+export function setAutopilot(enabled: boolean) { return callFn<{ autopilot: boolean }>("ai-chat", { action: "autopilot", enabled }); }
 
 // Настройки теперь читаются и сохраняются ТОЛЬКО через защищённую
 // функцию settings-api. Прямого доступа браузера к таблице settings нет

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Avito Assistant</string>
+    <string name="title_activity_main">Avito Assistant</string>
+    <string name="package_name">ru.avitoassistant.app</string>
+    <string name="custom_url_scheme">ru.avitoassistant.app</string>
+</resources>

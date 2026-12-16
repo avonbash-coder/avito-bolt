@@ -1,11 +1,17 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
 import { callLlmChain, DEFAULT_BASE_URL, DEFAULT_MODEL } from "../_shared/keys.ts";
+import { corsPreflight, resolveCors } from "../_shared/cors.ts";
 
 /*
  * ai-tools — сервисные ИИ-задачи (фото, тексты, заголовки, разбор объявления,
  * task=ping для проверки связи из «Настроек» и task=saveKnowledge — обучение
  * ИИ из чата. СЕКРЕТЫ: APP_SHARED_SECRET, AI_API_KEY (резерв), SITE_ORIGIN.
+ *
+ * CORS: общий _shared/cors.ts (фикс 403 из APK) — preflight OPTIONS
+ * обрабатывается самой первой строкой (до проверки X-App-Secret),
+ * WebView-origin приложения (https://localhost, capacitor://localhost)
+ * разрешены всегда, при незаданном SITE_ORIGIN действует fallback «*».
  *
  * «Уникализация фото» (task=photoAdvice) умеет СМОТРЕТЬ на фото: фронтенд
  * сжимает выбранную в галерее телефона картинку до ≤1024px и передаёт
@@ -23,15 +29,9 @@ import { callLlmChain, DEFAULT_BASE_URL, DEFAULT_MODEL } from "../_shared/keys.t
  * Ни один api_key не логируется и не возвращается.
  */
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": Deno.env.get("SITE_ORIGIN") ?? "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey, X-App-Secret",
-};
-
-function jsonResponse(payload: unknown, status = 200) {
+function jsonResponse(payload: unknown, status = 200, cors: Record<string, string> = {}) {
   return new Response(JSON.stringify(payload), {
-    status, headers: { ...corsHeaders, "Content-Type": "application/json" },
+    status, headers: { ...cors, "Content-Type": "application/json", "Vary": "Origin" },
   });
 }
 
@@ -55,10 +55,14 @@ const prompts: Record<string, string> = {
 const VISION_MODEL_ZAI = "glm-4.5v";
 
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") return new Response(null, { status: 200, headers: corsHeaders });
+  // Preflight — САМОЕ ПЕРВОЕ, до проверки секрета и любых других проверок (фикс 403 из APK).
+  if (req.method === "OPTIONS") return corsPreflight(req);
+  const cors = resolveCors(req);
+  if (!cors.ok) return cors.response;
+  const corsHeaders = cors.ok ? cors.headers : {};
 
   const denied = accessError(req);
-  if (denied) return jsonResponse({ error: denied }, 401);
+  if (denied) return jsonResponse({ error: denied }, 401, corsHeaders);
 
   try {
     const body = await req.json().catch(() => null);
@@ -98,7 +102,7 @@ Deno.serve(async (req: Request) => {
         endpoint: result.endpoint,
         keyTitle: result.used.title,
         keySource: result.used.source,
-      });
+      }, 200, corsHeaders);
     }
 
     // Обучение ИИ из чата (карточка «✨ Обучить ИИ этому ответу?» в «Чатах»):
@@ -109,13 +113,13 @@ Deno.serve(async (req: Request) => {
       const answer = String(body?.answer ?? "").trim().slice(0, 8000);
       const chatId = body?.chatId ? String(body.chatId) : "";
       if (!question || !answer) {
-        return jsonResponse({ error: "Для обучения нужны question (вопрос покупателя) и answer (ответ продавца)" }, 400);
+        return jsonResponse({ error: "Для обучения нужны question (вопрос покупателя) и answer (ответ продавца)" }, 400, corsHeaders);
       }
       let productId: string | null = null;
       if (chatId) {
         const { data: chat, error: chatError } = await supabase
           .from("chats").select("id, product_id").eq("id", chatId).maybeSingle();
-        if (chatError || !chat) return jsonResponse({ error: "Чат не найден — обновите страницу и попробуйте ещё раз" }, 404);
+        if (chatError || !chat) return jsonResponse({ error: "Чат не найден — обновите страницу и попробуйте ещё раз" }, 404, corsHeaders);
         productId = chat.product_id ?? null;
       }
       let inserted: { id: string } | null = null;
@@ -135,10 +139,10 @@ Deno.serve(async (req: Request) => {
       } else {
         inserted = data;
       }
-      return jsonResponse({ saved: true, id: inserted?.id ?? null, product_id: productId });
+      return jsonResponse({ saved: true, id: inserted?.id ?? null, product_id: productId }, 200, corsHeaders);
     }
 
-    if (typeof task !== "string" || !prompts[task]) return jsonResponse({ error: "Неизвестная задача ИИ" }, 400);
+    if (typeof task !== "string" || !prompts[task]) return jsonResponse({ error: "Неизвестная задача ИИ" }, 400, corsHeaders);
 
     // Фото для «Уникализации фото»: data:image/... (телефонное фото, сжатое
     // браузером до ≤1024px). Больше 4 МБ не принимаем — это уже не фото, а баг.
@@ -201,9 +205,9 @@ Deno.serve(async (req: Request) => {
         ],
       },
     });
-    return jsonResponse({ result: result.content, model: result.model });
+    return jsonResponse({ result: result.content, model: result.model }, 200, corsHeaders);
   } catch (error) {
     const { status, body: payload } = llmErrorPayload(error);
-    return jsonResponse(payload, status);
+    return jsonResponse(payload, status, corsHeaders);
   }
 });

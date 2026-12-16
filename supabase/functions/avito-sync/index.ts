@@ -1,4 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { corsPreflight, resolveCors } from "../_shared/cors.ts";
 
 /*
  * avito-sync — импорт чатов и сообщений из мессенджера Авито в базу.
@@ -7,6 +8,11 @@ import { createClient } from "npm:@supabase/supabase-js@2";
  *          AVITO_USER_ID (необязателен — user id определяется автоматически
  *          через /core/v1/accounts/self, секрет остаётся запасным),
  *          SITE_ORIGIN (необязателен).
+ *
+ * CORS: общий _shared/cors.ts (фикс 403 из APK) — preflight OPTIONS
+ * обрабатывается самой первой строкой (до проверки X-App-Secret),
+ * WebView-origin приложения (https://localhost, capacitor://localhost)
+ * разрешены всегда, при незаданном SITE_ORIGIN действует fallback «*».
  *
  * Что нового по сравнению со старой версией:
  *   - AVITO_USER_ID больше не обязателен: функция сама определяет профиль
@@ -19,15 +25,9 @@ import { createClient } from "npm:@supabase/supabase-js@2";
  *   - при HTTP 429 (лимит запросов) один автоповтор через 1.5 сек.
  */
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": Deno.env.get("SITE_ORIGIN") ?? "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey, X-App-Secret",
-};
-
-function jsonResponse(payload: unknown, status = 200) {
+function jsonResponse(payload: unknown, status = 200, cors: Record<string, string> = {}) {
   return new Response(JSON.stringify(payload), {
-    status, headers: { ...corsHeaders, "Content-Type": "application/json" },
+    status, headers: { ...cors, "Content-Type": "application/json", "Vary": "Origin" },
   });
 }
 
@@ -115,12 +115,14 @@ async function resolveUserId(token: string, fallbackSecret: string): Promise<num
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { status: 200, headers: corsHeaders });
-  }
+  // Preflight — САМОЕ ПЕРВОЕ, до проверки секрета и любых других проверок (фикс 403 из APK).
+  if (req.method === "OPTIONS") return corsPreflight(req);
+  const cors = resolveCors(req);
+  if (!cors.ok) return cors.response;
+  const corsHeaders = cors.ok ? cors.headers : {};
 
   const denied = accessError(req);
-  if (denied) return jsonResponse({ error: denied }, 401);
+  if (denied) return jsonResponse({ error: denied }, 401, corsHeaders);
 
   try {
     const body = await req.json().catch(() => ({}));
@@ -133,7 +135,7 @@ Deno.serve(async (req: Request) => {
     const fallbackUserId = (Deno.env.get("AVITO_USER_ID") ?? "").trim();
 
     if (!clientId || !clientSecret) {
-      return jsonResponse({ error: "Секреты Авито не заданы: добавьте AVITO_CLIENT_ID и AVITO_CLIENT_SECRET в Supabase Secrets." }, 400);
+      return jsonResponse({ error: "Секреты Авито не заданы: добавьте AVITO_CLIENT_ID и AVITO_CLIENT_SECRET в Supabase Secrets." }, 400, corsHeaders);
     }
 
     const token = await getAccessToken(clientId, clientSecret);
@@ -245,8 +247,8 @@ Deno.serve(async (req: Request) => {
       }).eq("id", localChat.id);
     }
 
-    return jsonResponse({ importedChats, importedMessages });
+    return jsonResponse({ importedChats, importedMessages }, 200, corsHeaders);
   } catch (err) {
-    return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+    return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500, corsHeaders);
   }
 });

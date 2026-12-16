@@ -2,12 +2,13 @@ import { useEffect, useState } from "react";
 import {
   BarChart3, Bell, BookOpen, ClipboardList, Eye, FileText, Heart, Home, Image, LayoutDashboard,
   MessageCircle, MessageSquareText, Package, PackageOpen, Plus, RotateCcw, Search, Settings,
-  ShoppingBag, Sparkles, Type, User, Users2, WalletCards,
+  ShoppingBag, Sparkles, Type, User, UserCheck, Users2, WalletCards,
 } from "lucide-react";
 import ChatView from "@/views/ChatView";
 import ListingsView from "@/views/ListingsView";
 import AiHubView from "@/views/AiHubView";
 import KnowledgeView from "@/views/KnowledgeView";
+import LeadsView from "@/views/LeadsView";
 import OrdersView from "@/views/OrdersView";
 import DemandView from "@/views/DemandView";
 import StatsView from "@/views/StatsView";
@@ -32,6 +33,7 @@ const menuGroups: { title: string; items: MenuItem[] }[] = [
       { id: "manage", label: "Работа с объявлениями", icon: ClipboardList },
       { id: "chat", label: "Сообщения с ИИ", icon: MessageSquareText },
       { id: "orders", label: "Заказы и заявки", icon: PackageOpen },
+      { id: "leads", label: "Лиды (заявки покупателей)", icon: UserCheck },
       { id: "waitlist", label: "Лист ожидания", icon: Users2 },
     ],
   },
@@ -77,6 +79,7 @@ function tabView(id: string): () => JSX.Element {
     case "products": return ProductsView;
     case "chat": return ChatView;
     case "orders": return OrdersView;
+    case "leads": return LeadsView;
     case "waitlist": return WaitlistView;
     case "demand": return DemandView;
     case "stats": return StatsView;

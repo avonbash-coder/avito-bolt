@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Box, Loader2, Plus, RotateCcw } from "lucide-react";
-import { supabase, type ReturnRow } from "@/lib/db";
+import { supabase, type Product, type ProductVariant, type ReturnRow } from "@/lib/db";
 import { Button, Card, EmptyState, Loading, PageHeader } from "@/components/ui";
 
 type Filter = "all" | "received" | "processed";
@@ -13,6 +13,8 @@ const FILTERS: { id: Filter; label: string }[] = [
 
 function ReturnsView() {
   const [rows, setRows] = useState<ReturnRow[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [variants, setVariants] = useState<ProductVariant[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<Filter>("all");
   const [showForm, setShowForm] = useState(false);
@@ -20,19 +22,27 @@ function ReturnsView() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const [form, setForm] = useState({ order_ref: "", buyer_name: "", reason: "", amount: "" });
+  const [form, setForm] = useState({ order_ref: "", buyer_name: "", reason: "", amount: "", variant_id: "" });
   // id возвратов, которые уже отправлены на склад в этой сессии (защита от двойной записи)
   const [returnedIds, setReturnedIds] = useState<Set<string>>(new Set());
 
   const load = useCallback(async () => {
     setLoading(true);
-    const { data, error } = await supabase.from("returns_tbl").select("*").order("created_at", { ascending: false });
-    if (error) setError(error.message);
-    setRows(data ?? []);
+    const [r, p, v] = await Promise.all([
+      supabase.from("returns_tbl").select("*").order("created_at", { ascending: false }),
+      supabase.from("products").select("*").order("name"),
+      supabase.from("product_variants").select("*").order("size"),
+    ]);
+    if (r.error) setError(r.error.message);
+    setRows(r.data ?? []);
+    setProducts(p.data ?? []);
+    setVariants(v.data ?? []);
     setLoading(false);
   }, []);
 
   useEffect(() => { load(); }, [load]);
+
+  const productById = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
 
   const filtered = useMemo(() => (filter === "all" ? rows : rows.filter((r) => r.status === filter)), [rows, filter]);
   const receivedCount = rows.filter((r) => r.status === "received").length;
@@ -48,46 +58,68 @@ function ReturnsView() {
       reason: form.reason.trim(),
       amount: Number(form.amount) || 0,
       status: "received",
+      // Пункт 6.4: возврат привязан к конкретному варианту товара (размер/цвет).
+      variant_id: form.variant_id || null,
     });
     setSaving(false);
     if (error) { setError(error.message); return; }
-    setForm({ order_ref: "", buyer_name: "", reason: "", amount: "" });
+    setForm({ order_ref: "", buyer_name: "", reason: "", amount: "", variant_id: "" });
     setShowForm(false);
     load();
   }
 
-  /** Возврат на склад: запись в stock_movements (+1 к остатку варианта, если товар найден в базе). */
+  /** Возврат на склад (пункт 6.4): если у возврата указан variant_id —
+   *  остаток +1 именно этого варианта; иначе — прежний поиск по названию. */
   async function returnToStock(row: ReturnRow) {
     if (returnedIds.has(row.id)) return;
     setBusyId(row.id); setError(""); setNotice("");
     try {
-      // order_ref — это external_id заказа (или название для ручных). Сначала
-      // достаём item_title из orders, затем ищем товар по названию.
-      let title = row.order_ref;
-      if (row.order_ref) {
-        const { data: order } = await supabase.from("orders").select("item_title").eq("external_id", row.order_ref).maybeSingle();
-        if (order?.item_title) title = order.item_title;
-      }
-      const { data: product } = await supabase
-        .from("products").select("id, name").ilike("name", title).limit(1).maybeSingle();
-      await supabase.from("stock_movements").insert({
-        product_id: product?.id ?? null,
-        variant_name: `Возврат: ${row.order_ref || row.buyer_name}`,
-        qty: 1,
-        type: "arrival",
-        diff: 1,
-      });
-      if (product) {
-        const { data: variant } = await supabase
-          .from("product_variants").select("id, quantity").eq("product_id", product.id).order("created_at").limit(1).maybeSingle();
-        if (variant) await supabase.from("product_variants").update({ quantity: variant.quantity + 1 }).eq("id", variant.id);
+      const linked = row.variant_id ? variants.find((v) => v.id === row.variant_id) : undefined;
+      if (linked) {
+        // Возврат с привязкой к варианту: +1 шт. точно этому размеру/цвету.
+        const { error: upErr } = await supabase
+          .from("product_variants").update({ quantity: linked.quantity + 1 }).eq("id", linked.id);
+        if (upErr) throw upErr;
+        const { error: mvErr } = await supabase.from("stock_movements").insert({
+          product_id: linked.product_id,
+          variant_id: linked.id,
+          variant_name: `Возврат: ${productById.get(linked.product_id)?.name ?? "Товар"} · ${linked.size || "—"} / ${linked.color || "—"}`,
+          qty: 1,
+          type: "arrival",
+          diff: 1,
+        });
+        if (mvErr) throw mvErr;
+        setNotice(`Возврат ${row.order_ref || row.buyer_name} отправлен на склад: остаток варианта стал ${linked.quantity + 1} шт., запись с привязкой к варианту — в «Складе».`);
+      } else {
+        // Прежний путь: поиск товара по названию (order_ref → item_title → товар).
+        let title = row.order_ref;
+        if (row.order_ref) {
+          const { data: order } = await supabase.from("orders").select("item_title").eq("external_id", row.order_ref).maybeSingle();
+          if (order?.item_title) title = order.item_title;
+        }
+        const { data: product } = await supabase
+          .from("products").select("id, name").ilike("name", title).limit(1).maybeSingle();
+        await supabase.from("stock_movements").insert({
+          product_id: product?.id ?? null,
+          variant_name: `Возврат: ${row.order_ref || row.buyer_name}`,
+          qty: 1,
+          type: "arrival",
+          diff: 1,
+        });
+        if (product) {
+          const { data: variant } = await supabase
+            .from("product_variants").select("id, quantity").eq("product_id", product.id).order("created_at").limit(1).maybeSingle();
+          if (variant) await supabase.from("product_variants").update({ quantity: variant.quantity + 1 }).eq("id", variant.id);
+        }
+        setNotice(product
+          ? `Возврат ${row.order_ref || row.buyer_name} отправлен на склад: остаток варианта увеличен на 1, запись добавлена в «Склад».`
+          : `Возврат ${row.order_ref || row.buyer_name} отправлен на склад: запись добавлена в «Склад» (товар в базе не найден — остаток не менялся).`);
       }
       await supabase.from("returns_tbl").update({ status: "processed" }).eq("id", row.id);
       setReturnedIds((prev) => new Set(prev).add(row.id));
-      setNotice(product
-        ? `Возврат ${row.order_ref || row.buyer_name} отправлен на склад: остаток варианта увеличен на 1, запись добавлена в «Склад».`
-        : `Возврат ${row.order_ref || row.buyer_name} отправлен на склад: запись добавлена в «Склад» (товар в базе не найден — остаток не менялся).`);
       load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось вернуть на склад");
     } finally {
       setBusyId(null);
     }
@@ -137,6 +169,16 @@ function ReturnsView() {
             <input value={form.buyer_name} onChange={(e) => setForm({ ...form, buyer_name: e.target.value })} placeholder="Покупатель" className="field" />
           </div>
           <input value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} placeholder="Причина: не подошёл размер, брак…" className="field" />
+          {/* Пункт 6.4: возврат привязывается к варианту — «Вернуть на склад»
+              увеличит остаток именно этого размера/цвета. Необязательно. */}
+          <select value={form.variant_id} onChange={(e) => setForm({ ...form, variant_id: e.target.value })} className="field">
+            <option value="">Вариант товара (размер / цвет) — не указан</option>
+            {variants.map((v) => (
+              <option key={v.id} value={v.id}>
+                {productById.get(v.product_id)?.name ?? "Товар"} · {v.size || "—"} / {v.color || "—"} · в наличии {v.quantity} шт
+              </option>
+            ))}
+          </select>
           <div className="flex gap-3 items-center">
             <input value={form.amount} onChange={(e) => setForm({ ...form, amount: e.target.value })} placeholder="Сумма, ₽" inputMode="numeric" className="field w-40" />
             <Button variant="primary" onClick={add} disabled={saving}>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useRef, useState, type ChangeEvent } from "react";
 import { ImagePlus, Loader2, Sparkles, Wand2, X } from "lucide-react";
 import { runAiTool, ApiError } from "@/lib/api";
 import { AiResultModal, Button, Card, PageHeader } from "@/components/ui";

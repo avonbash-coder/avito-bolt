@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, ChevronLeft, Loader2, MoreVertical, Plus, RefreshCw, Search, Send, Sparkles, StickyNote, Trash2 } from "lucide-react";
 import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate } from "@/lib/db";
-import { loadChats, loadMessages, saveKnowledge, sendChatMessage, syncAvito } from "@/lib/api";
+import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito } from "@/lib/api";
 import { playEscalationSound, playNotificationSound } from "@/lib/sound";
 import { Button } from "@/components/ui";
 
@@ -49,6 +49,9 @@ function ChatView() {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "unread">("all");
   const [menuOpen, setMenuOpen] = useState(false);
+  // Автопилот ИИ (пункт 6.3): null — ещё не загрузили. Выключенный автопилот —
+  // ответы ИИ остаются черновиками и не уходят покупателям в Авито.
+  const [autopilot, setAutopilotState] = useState<boolean | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   // Диалоги + последние сообщения по каждому чату (реальные данные из базы).
@@ -89,6 +92,29 @@ function ChatView() {
       }
     })();
   }, [refresh]);
+
+  // Тумблер автопилота хранится в настройках (settings.autopilot_enabled),
+  // читаем при открытии вкладки «Чаты».
+  useEffect(() => {
+    getAutopilot()
+      .then((r) => setAutopilotState(r.autopilot))
+      .catch(() => setAutopilotState(null));
+  }, []);
+
+  /** Переключение автопилота (пункт 6.3): «Остановить автопилот» — ответы
+   *  ИИ сохраняются черновиками и не уходят покупателям в Авито. */
+  async function toggleAutopilot() {
+    if (autopilot === null) return;
+    const next = !autopilot;
+    setAutopilotState(next); // мгновенная обратная связь, откат при ошибке
+    try {
+      const r = await setAutopilot(next);
+      setAutopilotState(r.autopilot);
+    } catch (e) {
+      setAutopilotState(!next);
+      setError(e instanceof Error ? e.message : "Не удалось переключить автопилот");
+    }
+  }
 
   // Открытый диалог: загрузка сообщений + живая подписка на новые.
   useEffect(() => {
@@ -134,11 +160,16 @@ function ChatView() {
   }
 
   // Отправка зависит от выбранного режима:
-  //  - «Я отвечаю» — ручной ответ продавца: пишется как сообщение продавца
-  //    (role 'seller'), гасит needs_attention и показывает карточку
-  //    «✨ Обучить ИИ этому ответу?» с вопросом покупателя и этим ответом;
+  //  - «Я отвечаю» — ручной ответ продавца уходит НАСТОЯЩИМ сообщением в
+  //    Авито (пункт 6.1): Edge-функция avito-api отправляет его методом
+  //    /messenger/v1, пишет messages (role 'seller', avito_message_id,
+  //    status 'sent') и гасит needs_attention. При ошибке текст
+  //    ВОЗВРАЩАЕТСЯ в поле ввода — ничего не теряется. После успешного
+  //    ответа показывается карточка «✨ Обучить ИИ этому ответу?».
   //  - «Покупатель (тест)» — сообщение от имени покупателя: отвечает ИИ
   //    (Edge-функция ai-chat); при эскалации — звук и предупреждение.
+  //    Ответ ИИ может уйти покупателю в Авито (автопилот включён) или
+  //    сохраниться черновиком (выключен/тихие часы/лимит/стоп-слово).
   async function send() {
     if (!activeId || !input.trim() || sending) return;
     const text = input.trim();
@@ -148,25 +179,35 @@ function ChatView() {
     setTeachDone("");
     try {
       if (mode === "seller") {
-        const { error: insertError } = await supabase
-          .from("messages").insert({ chat_id: activeId, role: "seller", text });
-        if (insertError) throw insertError;
-        // Ручной ответ дан — диалог больше не «требует ответа».
-        await supabase.from("chats").update({ needs_attention: false }).eq("id", activeId);
+        const result = await sendSellerMessage(activeId, text);
         const lastBuyer = messages.filter((m) => m.role === "buyer").slice(-1)[0]?.text ?? "";
         setMessages(await loadMessages(activeId));
         await refresh();
         if (lastBuyer) setTeachPair({ question: lastBuyer, answer: text });
-      } else {
-        const result = await sendChatMessage(activeId, text);
-        if (result.escalated) {
-          setEscalatedNow(true);
-          playEscalationSound();
+        if (!result.sent && !result.local) {
+          setError("Сообщение записано в базу, но в Авито не ушло (нет привязки чата). Проверьте чат в Авито.");
         }
-        setMessages(await loadMessages(activeId));
-        await refresh();
+      } else {
+        try {
+          const result = await sendChatMessage(activeId, text);
+          if (result.escalated) {
+            setEscalatedNow(true);
+            playEscalationSound();
+          }
+          if (result.sendError) setError(result.sendError);
+          setMessages(await loadMessages(activeId));
+          await refresh();
+        } catch (e) {
+          // 429/ошибки: черновик и сообщение покупателя уже сохранены на
+          // сервере — перезагружаем историю, чтобы они были видны.
+          setMessages(await loadMessages(activeId));
+          await refresh();
+          throw e;
+        }
       }
     } catch (e) {
+      // Пункт 6.1: текст не теряется — возвращаем его в поле ввода.
+      setInput(text);
       setError(e instanceof Error ? e.message : "Ошибка отправки");
     } finally {
       setSending(false);
@@ -385,6 +426,14 @@ function ChatView() {
           <div key={message.id} className={`flex ${message.role === "buyer" ? "justify-start" : "justify-end"}`}>
             <div className={`max-w-[75%] rounded-2xl px-3.5 py-2.5 text-sm whitespace-pre-wrap break-words ${message.role === "buyer" ? "bg-[#1C1C1E] text-white rounded-bl-sm" : "bg-[#A855F7] text-white rounded-br-sm"}`}>
               {message.text}
+              {/* Статус доставки (пункт 6.1): черновик/сбой видны только для
+                  исходящих в чатах, привязанных к Авито. */}
+              {message.role !== "buyer" && current?.avito_chat_id && message.status === "draft" && (
+                <span className="block text-[10px] text-[#1C1C1E]/80 mt-1 opacity-90">черновик — покупателю не отправлено</span>
+              )}
+              {message.role !== "buyer" && current?.avito_chat_id && message.status === "failed" && (
+                <span className="block text-[10px] text-white/80 mt-1">не отправлено — ошибка Авито</span>
+              )}
             </div>
           </div>
         ))}
@@ -428,7 +477,9 @@ function ChatView() {
         </div>
       )}
 
-      {/* Режим ввода: ручной ответ продавца или тестовое сообщение покупателя */}
+      {/* Режим ввода: ручной ответ продавца или тестовое сообщение покупателя.
+          Справа — тумблер автопилота (пункт 6.3): «выкл» = ответы ИИ остаются
+          черновиками и не уходят покупателям в Авито. */}
       <div className="flex items-center gap-2 pt-2">
         <button type="button" onClick={() => setMode("seller")}
           className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "seller" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
@@ -438,9 +489,13 @@ function ChatView() {
           className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "buyer" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
           Покупатель (тест)
         </button>
-        <span className="ml-auto text-[10px] text-[#48484A] hidden sm:block">
-          {mode === "seller" ? "Сообщение уйдёт от вашего имени" : "Сообщение от покупателя — ответит ИИ"}
-        </span>
+        <button type="button" onClick={() => void toggleAutopilot()}
+          title="Автопилот: ответы ИИ уходят покупателям в Авито автоматически. Выключите — ответы будут сохраняться черновиками для вашей проверки. Хранится в настройках, действует для всех чатов."
+          aria-label="Остановить/включить автопилот ИИ"
+          className={`ml-auto px-3.5 py-1.5 rounded-full text-xs transition-colors flex items-center gap-1.5 ${autopilot === true ? "bg-[#0F2B1D] text-[#00D26A] border border-[#1E4D35]" : autopilot === false ? "bg-[#3A1C1C] text-[#FF6B5E] border border-[#5A2E2E]" : "bg-[#2C2C2E] text-[#8E8E93]"}`}>
+          <span className={`w-2 h-2 rounded-full ${autopilot === true ? "bg-[#00D26A]" : autopilot === false ? "bg-[#FF6B5E]" : "bg-[#8E8E93]"}`} />
+          Автопилот {autopilot === null ? "…" : autopilot ? "вкл" : "выкл"}
+        </button>
       </div>
       <div className="pt-2 flex items-center gap-2">
         <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void send(); }}

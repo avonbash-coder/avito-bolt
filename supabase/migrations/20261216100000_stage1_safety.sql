@@ -12,6 +12,8 @@
      - status: 'draft' (черновик, ещё не в Авито), 'pending' (отправляется),
        'sent' (успешно отправлено), 'failed' (сбой отправки). Существующие
        строки получают 'draft' — статус важен только для исходящих.
+     - send_error — текст последней ошибки отправки (заполняется при
+       status 'failed', пишется Edge-функциями avito-api / ai-chat).
   2. rate_events + RPC (6.3)
      - rate_events — журнал событий лимитов (бакет + время; для бакета
        ai_tokens ещё и оценка израсходованных токенов). RLS включён без
@@ -25,7 +27,9 @@
   3. settings.autopilot_enabled (6.3)
      - Тумблер «автопилота» ИИ: отправлять ли ответы ИИ покупателям в Авито
        автоматически. Читается/пишется функцией ai-chat (service_role),
-       т.к. settings-api менять нельзя. Значение по умолчанию — true.
+       т.к. settings-api менять нельзя. Значение по умолчанию — false
+       (автопилот выключен: ответы ИИ остаются черновиками, пока продавец
+       не включит тумблер).
   4. variant_id у orders / returns_tbl / stock_movements (6.4)
      - Прямая ссылка на вариант (product_variants.id) вместо поиска по
        названию: заказы, возвраты и движения склада можно привязать к
@@ -39,6 +43,7 @@
 
 ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS avito_message_id text;
 ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'draft';
+ALTER TABLE public.messages ADD COLUMN IF NOT EXISTS send_error text;
 
 DO $$
 BEGIN
@@ -55,6 +60,13 @@ END
 $$;
 
 -- Дедупликация: одно сообщение Авито — одна строка в messages.
+-- Вставляющий код (avito-api sendMessage, ai-chat insertAssistantRow) делает
+-- обычную INSERT и обрабатывает код 23505 как «уже отправлено», поэтому
+-- индекс остаётся ЧАСТИЧНЫМ на (avito_message_id): он ловит дубликат при
+-- обычной INSERT и ускоряет поиск существующей строки .eq("avito_message_id",
+-- ...) — этот поиск в коде идёт без chat_id. Составной (chat_id,
+-- avito_message_id) использовать нельзя: тогда один avito_message_id мог бы
+-- лежать в двух чатах, и .maybeSingle() вернул бы ошибку.
 CREATE UNIQUE INDEX IF NOT EXISTS messages_avito_message_id_key
   ON public.messages (avito_message_id)
   WHERE avito_message_id IS NOT NULL;
@@ -168,7 +180,7 @@ REVOKE EXECUTE ON FUNCTION public.rpc_ai_token_quota(integer, integer, boolean) 
 
 -- ============ 3. settings: тумблер автопилота ИИ (пункт 6.3) ============
 
-ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS autopilot_enabled boolean NOT NULL DEFAULT true;
+ALTER TABLE public.settings ADD COLUMN IF NOT EXISTS autopilot_enabled boolean NOT NULL DEFAULT false;
 
 -- ============ 4. variant_id: заказы, возвраты, движения склада (6.4) ============
 

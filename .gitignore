@@ -27,3 +27,6 @@ dist-ssr
 supabase/functions-deploy-state.json
 supabase/.temp/
 supabase/.branches/
+
+# APK-сборка: источники иконок/сплэша создаются в CI из public/favicon.svg
+/assets/

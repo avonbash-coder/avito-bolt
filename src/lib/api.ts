@@ -225,7 +225,7 @@ export function aiKeysCheck(id: string) {
   }>("ai-keys-api", { action: "check", id });
 }
 
-export async function loadMessages(chatId: string): Promise<Message[]> { const { data, error } = await supabase.from("messages").select("*").eq("chat_id", chatId).order("created_at", { ascending: true }).limit(200); if (error) throw error; return data ?? []; }
+export async function loadMessages(chatId: string): Promise<Message[]> { const { data, error } = await supabase.from("messages").select("*").eq("chat_id", chatId).order("created_at", { ascending: false }).limit(200); if (error) throw error; return (data ?? []).reverse(); }
 export async function loadChats(): Promise<Chat[]> {
   const { data, error } = await supabase
     .from("chats")

@@ -78,14 +78,14 @@ const menuGroups: { title: string; items: MenuItem[] }[] = [
   },
 ];
 
-function tabView(id: string): () => JSX.Element {
+function tabView(id: string, onOpenProducts?: () => void): () => JSX.Element {
   switch (id) {
     case "listings": return ListingsView;
     case "manage": return ListingsView;
     case "products": return ProductsView;
     case "chat": return ChatView;
     case "orders": return OrdersView;
-    case "leads": return LeadsView;
+    case "leads": return () => <LeadsView onOpenProducts={onOpenProducts} />;
     case "waitlist": return WaitlistView;
     case "demand": return DemandView;
     case "stats": return StatsView;
@@ -540,7 +540,7 @@ function App() {
     <div className="min-h-screen bg-black text-white flex justify-center">
       <div className="w-full max-w-md flex flex-col min-h-screen relative">
         <main className={`flex-1 overflow-y-auto p-4 app-main${menuItem ? " app-main-with-header" : ""}`}>
-          {menuItem ? (() => { const View = tabView(menuItem); return <View />; })()
+          {menuItem ? (() => { const View = tabView(menuItem, () => openMenu("products")); return <View />; })()
             : tab === "home" ? <HomeScreen onOpenChats={() => selectTab("chats")} onOpen={openMenu} />
             : tab === "chats" ? <ChatView />
             : tab === "stock" ? <StockView />

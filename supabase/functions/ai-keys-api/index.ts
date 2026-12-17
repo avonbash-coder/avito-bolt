@@ -1,6 +1,7 @@
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { callLlm, LlmError, type CallLlmResult } from "../_shared/llm.ts";
 import { AI_KEYS_LIMIT, classifyFailure, DEFAULT_MODEL, fallbackModelsFor, shouldTryNextModel } from "../_shared/keys.ts";
+import { corsPreflight, resolveCors } from "../_shared/cors.ts";
 
 /*
  * ai-keys-api — единственное «окошко» к таблице ai_keys (до 10 ключей ИИ).
@@ -22,17 +23,16 @@ import { AI_KEYS_LIMIT, classifyFailure, DEFAULT_MODEL, fallbackModelsFor, shoul
  *
  * СЕКРЕТЫ: APP_SHARED_SECRET, SITE_ORIGIN (необязательно).
  * api_key НИКОГДА не возвращается, не логируется и не попадает в ошибки.
+ *
+ * CORS: общий _shared/cors.ts (фикс 403 из APK) — preflight OPTIONS
+ * обрабатывается самой первой строкой (до проверки X-App-Secret),
+ * WebView-origin приложения (https://localhost, capacitor://localhost)
+ * разрешены всегда, при незаданном SITE_ORIGIN действует fallback «*».
  */
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": Deno.env.get("SITE_ORIGIN") ?? "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey, X-App-Secret",
-};
-
-function jsonResponse(payload: unknown, status = 200) {
+function jsonResponse(payload: unknown, status = 200, cors: Record<string, string> = {}) {
   return new Response(JSON.stringify(payload), {
-    status, headers: { ...corsHeaders, "Content-Type": "application/json" },
+    status, headers: { ...cors, "Content-Type": "application/json", "Vary": "Origin" },
   });
 }
 
@@ -116,16 +116,20 @@ async function deactivateOthers(supabase: SupabaseClient, exceptId?: string): Pr
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") return new Response(null, { status: 200, headers: corsHeaders });
+  // Preflight — САМОЕ ПЕРВОЕ, до проверки секрета и любых других проверок (фикс 403 из APK).
+  if (req.method === "OPTIONS") return corsPreflight(req);
+  const cors = resolveCors(req);
+  if (!cors.ok) return cors.response;
+  const corsHeaders = cors.ok ? cors.headers : {};
 
   const denied = accessError(req);
-  if (denied) return jsonResponse({ error: denied }, 401);
+  if (denied) return jsonResponse({ error: denied }, 401, corsHeaders);
 
   try {
     const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") {
-      return jsonResponse({ error: "Ожидается JSON-тело с action: list / create / update / activate / delete / check." }, 400);
+      return jsonResponse({ error: "Ожидается JSON-тело с action: list / create / update / activate / delete / check." }, 400, corsHeaders);
     }
     const action = (body as RowIn).action;
     const id = asText((body as RowIn).id);
@@ -137,22 +141,22 @@ Deno.serve(async (req: Request) => {
         .order("priority", { ascending: true })
         .order("created_at", { ascending: true })
         .limit(50);
-      if (error) return jsonResponse({ error: dbErrorText(error.message ?? "", error.code) }, 500);
+      if (error) return jsonResponse({ error: dbErrorText(error.message ?? "", error.code) }, 500, corsHeaders);
       const keys = (data ?? []).map((row) => toPublicRow(row as Record<string, unknown>));
-      return jsonResponse({ keys, count: keys.length, limit: AI_KEYS_LIMIT });
+      return jsonResponse({ keys, count: keys.length, limit: AI_KEYS_LIMIT }, 200, corsHeaders);
     }
 
     if (action === "create") {
       const { count, error: countErr } = await supabase
         .from("ai_keys")
         .select("id", { count: "exact", head: true });
-      if (countErr) return jsonResponse({ error: dbErrorText(countErr.message ?? "", countErr.code) }, 500);
+      if (countErr) return jsonResponse({ error: dbErrorText(countErr.message ?? "", countErr.code) }, 500, corsHeaders);
       if ((count ?? 0) >= AI_KEYS_LIMIT) {
-        return jsonResponse({ error: `Лимит: можно сохранить не более ${AI_KEYS_LIMIT} ключей. Удалите или отредактируйте существующие.` }, 400);
+        return jsonResponse({ error: `Лимит: можно сохранить не более ${AI_KEYS_LIMIT} ключей. Удалите или отредактируйте существующие.` }, 400, corsHeaders);
       }
 
       const check = validateKeyFields(body as RowIn, { requireApiKey: true });
-      if (check.error || !check.fields) return jsonResponse({ error: check.error }, 400);
+      if (check.error || !check.fields) return jsonResponse({ error: check.error }, 400, corsHeaders);
 
       // Первый ключ автоматически становится активным; явный is_active=true гасит остальные.
       const wantActive = (body as RowIn).is_active === true;
@@ -161,54 +165,54 @@ Deno.serve(async (req: Request) => {
       if (insert.is_active === true) await deactivateOthers(supabase);
 
       const { data, error } = await supabase.from("ai_keys").insert(insert).select(`${PUBLIC_COLUMNS}, api_key`).maybeSingle();
-      if (error) return jsonResponse({ error: dbErrorText(error.message ?? "", error.code) }, 500);
-      return jsonResponse({ key: toPublicRow((data ?? {}) as Record<string, unknown>) }, 201);
+      if (error) return jsonResponse({ error: dbErrorText(error.message ?? "", error.code) }, 500, corsHeaders);
+      return jsonResponse({ key: toPublicRow((data ?? {}) as Record<string, unknown>) }, 201, corsHeaders);
     }
 
     if (action === "update") {
-      if (!id) return jsonResponse({ error: "Укажите id ключа." }, 400);
+      if (!id) return jsonResponse({ error: "Укажите id ключа." }, 400, corsHeaders);
       const patchIn = ((body as RowIn).patch ?? {}) as RowIn;
       const check = validateKeyFields(patchIn, { requireApiKey: false });
-      if (check.error || !check.fields) return jsonResponse({ error: check.error }, 400);
+      if (check.error || !check.fields) return jsonResponse({ error: check.error }, 400, corsHeaders);
       const { data, error } = await supabase.from("ai_keys").update(check.fields).eq("id", id).select(`${PUBLIC_COLUMNS}, api_key`).maybeSingle();
-      if (error) return jsonResponse({ error: dbErrorText(error.message ?? "", error.code) }, 500);
-      if (!data) return jsonResponse({ error: "Ключ не найден." }, 404);
-      return jsonResponse({ key: toPublicRow(data as Record<string, unknown>) });
+      if (error) return jsonResponse({ error: dbErrorText(error.message ?? "", error.code) }, 500, corsHeaders);
+      if (!data) return jsonResponse({ error: "Ключ не найден." }, 404, corsHeaders);
+      return jsonResponse({ key: toPublicRow(data as Record<string, unknown>) }, 200, corsHeaders);
     }
 
     if (action === "activate") {
-      if (!id) return jsonResponse({ error: "Укажите id ключа." }, 400);
+      if (!id) return jsonResponse({ error: "Укажите id ключа." }, 400, corsHeaders);
       const exists = await supabase.from("ai_keys").select("id").eq("id", id).maybeSingle();
-      if (exists.error) return jsonResponse({ error: dbErrorText(exists.error.message ?? "", exists.error.code) }, 500);
-      if (!exists.data) return jsonResponse({ error: "Ключ не найден." }, 404);
+      if (exists.error) return jsonResponse({ error: dbErrorText(exists.error.message ?? "", exists.error.code) }, 500, corsHeaders);
+      if (!exists.data) return jsonResponse({ error: "Ключ не найден." }, 404, corsHeaders);
       await deactivateOthers(supabase, id);
       const { data, error } = await supabase.from("ai_keys").update({ is_active: true }).eq("id", id).select(`${PUBLIC_COLUMNS}, api_key`).maybeSingle();
-      if (error) return jsonResponse({ error: dbErrorText(error.message ?? "", error.code) }, 500);
-      if (!data) return jsonResponse({ error: "Ключ не найден." }, 404);
-      return jsonResponse({ key: toPublicRow(data as Record<string, unknown>) });
+      if (error) return jsonResponse({ error: dbErrorText(error.message ?? "", error.code) }, 500, corsHeaders);
+      if (!data) return jsonResponse({ error: "Ключ не найден." }, 404, corsHeaders);
+      return jsonResponse({ key: toPublicRow(data as Record<string, unknown>) }, 200, corsHeaders);
     }
 
     if (action === "delete") {
-      if (!id) return jsonResponse({ error: "Укажите id ключа." }, 400);
+      if (!id) return jsonResponse({ error: "Укажите id ключа." }, 400, corsHeaders);
       const { error } = await supabase.from("ai_keys").delete().eq("id", id);
-      if (error) return jsonResponse({ error: dbErrorText(error.message ?? "", error.code) }, 500);
-      return jsonResponse({ ok: true });
+      if (error) return jsonResponse({ error: dbErrorText(error.message ?? "", error.code) }, 500, corsHeaders);
+      return jsonResponse({ ok: true }, 200, corsHeaders);
     }
 
     if (action === "check") {
-      if (!id) return jsonResponse({ error: "Укажите id ключа." }, 400);
+      if (!id) return jsonResponse({ error: "Укажите id ключа." }, 400, corsHeaders);
       const { data: row, error } = await supabase
         .from("ai_keys")
         .select("id, base_url, model, api_key")
         .eq("id", id)
         .maybeSingle();
-      if (error) return jsonResponse({ error: dbErrorText(error.message ?? "", error.code) }, 500);
-      if (!row) return jsonResponse({ error: "Ключ не найден." }, 404);
+      if (error) return jsonResponse({ error: dbErrorText(error.message ?? "", error.code) }, 500, corsHeaders);
+      if (!row) return jsonResponse({ error: "Ключ не найден." }, 404, corsHeaders);
       const apiKey = typeof row.api_key === "string" ? row.api_key.trim() : "";
       if (!apiKey) {
         const hint = "Ключ пустой: отредактируйте запись и вставьте API-ключ.";
         await supabase.from("ai_keys").update({ last_status: "error", last_error: hint, last_checked_at: new Date().toISOString() }).eq("id", id);
-        return jsonResponse({ ok: false, status: "error", hint });
+        return jsonResponse({ ok: false, status: "error", hint }, 200, corsHeaders);
       }
       const baseUrl = (row.base_url ?? "").trim().replace(/\/+$/, "") || "https://api.z.ai/api/paas/v4";
       const model = (row.model ?? "").trim() || DEFAULT_MODEL;
@@ -240,7 +244,7 @@ Deno.serve(async (req: Request) => {
         }
         if (ok) {
           await supabase.from("ai_keys").update({ last_status: "ok", last_error: null, last_checked_at: new Date().toISOString() }).eq("id", id);
-          return jsonResponse({ ok: true, status: "ok", model: ok.model, requestedModel: model, endpoint: ok.endpoint });
+          return jsonResponse({ ok: true, status: "ok", model: ok.model, requestedModel: model, endpoint: ok.endpoint }, 200, corsHeaders);
         }
         throw firstError ?? new LlmError("Проверка не удалась", { httpStatus: 0 });
       } catch (e) {
@@ -258,12 +262,12 @@ Deno.serve(async (req: Request) => {
           model: lastModelTried,
           requestedModel: model,
           endpoint: `${baseUrl}/chat/completions`,
-        });
+        }, 200, corsHeaders);
       }
     }
 
-    return jsonResponse({ error: "Неизвестное действие. Используйте action: list / create / update / activate / delete / check." }, 400);
+    return jsonResponse({ error: "Неизвестное действие. Используйте action: list / create / update / activate / delete / check." }, 400, corsHeaders);
   } catch (err) {
-    return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500);
+    return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500, corsHeaders);
   }
 });

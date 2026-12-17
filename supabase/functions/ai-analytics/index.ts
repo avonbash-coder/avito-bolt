@@ -1,6 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
 import { callLlmChain, DEFAULT_BASE_URL, DEFAULT_MODEL } from "../_shared/keys.ts";
+import { corsPreflight, resolveCors } from "../_shared/cors.ts";
 
 /*
  * ai-analytics — ответы ИИ на вопросы по аналитике/продажам.
@@ -9,19 +10,18 @@ import { callLlmChain, DEFAULT_BASE_URL, DEFAULT_MODEL } from "../_shared/keys.t
  * при 1113/1302/1305/5xx), резерв — AI_API_KEY из Secrets с Base URL/моделью
  * из settings. Ключ нигде не логируется и не возвращается клиенту.
  *
+ * CORS: общий _shared/cors.ts (фикс 403 из APK) — preflight OPTIONS
+ * обрабатывается самой первой строкой (до проверки X-App-Secret),
+ * WebView-origin приложения (https://localhost, capacitor://localhost)
+ * разрешены всегда, при незаданном SITE_ORIGIN действует fallback «*».
+ *
  * Ошибки провайдера возвращаются структурированно:
  *   { error, httpStatus, providerCode, providerMessage, model, endpoint, hint, retried }
  */
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": Deno.env.get("SITE_ORIGIN") ?? "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey, X-App-Secret",
-};
-
-function jsonResponse(payload: unknown, status = 200) {
+function jsonResponse(payload: unknown, status = 200, cors: Record<string, string> = {}) {
   return new Response(JSON.stringify(payload), {
-    status, headers: { ...corsHeaders, "Content-Type": "application/json" },
+    status, headers: { ...cors, "Content-Type": "application/json", "Vary": "Origin" },
   });
 }
 
@@ -34,19 +34,21 @@ function accessError(req: Request): string | null {
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { status: 200, headers: corsHeaders });
-  }
+  // Preflight — САМОЕ ПЕРВОЕ, до проверки секрета и любых других проверок (фикс 403 из APK).
+  if (req.method === "OPTIONS") return corsPreflight(req);
+  const cors = resolveCors(req);
+  if (!cors.ok) return cors.response;
+  const corsHeaders = cors.ok ? cors.headers : {};
 
   const denied = accessError(req);
-  if (denied) return jsonResponse({ error: denied }, 401);
+  if (denied) return jsonResponse({ error: denied }, 401, corsHeaders);
 
   try {
     const body = await req.json().catch(() => null);
     const question = body?.question;
     const mode = body?.mode;
     if (typeof question !== "string" || !question.trim()) {
-      return jsonResponse({ error: "Задайте вопрос" }, 400);
+      return jsonResponse({ error: "Задайте вопрос" }, 400, corsHeaders);
     }
 
     const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
@@ -75,9 +77,9 @@ Deno.serve(async (req: Request) => {
       },
     });
 
-    return jsonResponse({ answer: llm.content });
+    return jsonResponse({ answer: llm.content }, 200, corsHeaders);
   } catch (err) {
     const { status, body: payload } = llmErrorPayload(err);
-    return jsonResponse(payload, status);
+    return jsonResponse(payload, status, corsHeaders);
   }
 });

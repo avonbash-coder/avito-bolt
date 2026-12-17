@@ -184,7 +184,7 @@ export async function callLlm(opts: CallLlmOptions): Promise<CallLlmResult> {
           "Content-Type": "application/json",
           Authorization: `Bearer ${opts.apiKey}`,
           // без User-Agent часть инфраструктуры Z.ai отвечает 1305 на «анонимные» клиенты
-          "User-Agent": "avito-bolt/1.0 (supabase-edge-function)",
+          "User-Agent": "avito-assistant/1.0 (supabase-edge-function)",
         },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs),

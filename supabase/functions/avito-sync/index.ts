@@ -74,7 +74,7 @@ type AvitoMessage = {
   author_id?: number | string;
   direction?: "in" | "out";
   content?: AvitoMessageContent;
-  created?: number;
+  created?: number | string;
   type?: string;
   is_read?: boolean;
   read?: number | null;
@@ -113,8 +113,8 @@ type AvitoChat = {
   unread_count?: number;
   online?: boolean;
   buyer_online?: boolean;
-  created?: number;
-  updated?: number;
+  created?: number | string;
+  updated?: number | string;
 };
 
 type ChatMetadata = {
@@ -149,11 +149,35 @@ function extractText(content?: AvitoMessageContent | null): string {
 }
 
 /** Время Авито (unix, секунды или миллисекунды) → ISO строка; null если некорректно. */
-function avitoCreatedToIso(created?: number): string | null {
+function avitoCreatedToIso(created?: number | string): string | null {
+  if (created == null || created === "") return null;
+  if (typeof created === "string") {
+    const trimmed = created.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) return avitoCreatedToIso(Number(trimmed));
+    const parsed = Date.parse(trimmed);
+    return Number.isNaN(parsed) ? null : new Date(parsed).toISOString();
+  }
   if (typeof created !== "number" || created <= 0) return null;
   const ms = created < 10_000_000_000 ? created * 1000 : created;
   const d = new Date(ms);
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+/** Числовое значение created в миллисекундах для сортировки. */
+function createdSortValue(created?: number | string): number {
+  if (created == null || created === "") return 0;
+  if (typeof created === "string") {
+    const trimmed = created.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const value = Number(trimmed);
+      return value < 10_000_000_000 ? value * 1000 : value;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  }
+  if (typeof created !== "number" || !Number.isFinite(created)) return 0;
+  return created < 10_000_000_000 ? created * 1000 : created;
 }
 
 function parsePrice(priceString?: string | null): number | null {
@@ -252,12 +276,12 @@ function buildMetadata(chat: AvitoChat, sellerId: number, buyer: BuyerInfo, mess
   // последний исходящий; системное/входящее последним → ✓, не ✓✓.
   const participantIds = chatParticipantIds(chat, sellerId);
   const actualLast = messages.length
-    ? messages.reduce((a, b) => ((b.created ?? 0) >= (a.created ?? 0) ? b : a))
+    ? messages.reduce((a, b) => (createdSortValue(b.created) >= createdSortValue(a.created) ? b : a))
     : chat.last_message ?? null;
   const realMessages = messages.filter((message) => !isSystemMessage(message, participantIds));
   const realWithText = realMessages.filter((message) => extractText(message.content).trim());
   const realLast = realWithText.length
-    ? realWithText.reduce((a, b) => ((b.created ?? 0) >= (a.created ?? 0) ? b : a))
+    ? realWithText.reduce((a, b) => (createdSortValue(b.created) >= createdSortValue(a.created) ? b : a))
     : chat.last_message && !isSystemMessage(chat.last_message, participantIds)
       ? chat.last_message
       : null;
@@ -312,19 +336,53 @@ async function messageExists(supabase: SupabaseClient, chatId: string, role: str
   return Boolean(data && data.length);
 }
 
+async function findExistingMessage(
+  supabase: SupabaseClient,
+  chatId: string,
+  role: "buyer" | "assistant" | "seller",
+  text: string,
+): Promise<{ id: string; status: string | null } | null> {
+  const roles = role === "buyer" ? ["buyer"] : ["assistant", "seller"];
+  const { data } = await supabase
+    .from("messages").select("id, status")
+    .eq("chat_id", chatId)
+    .in("role", roles)
+    .eq("text", text)
+    .order("created_at", { ascending: true })
+    .limit(1);
+  return data?.[0] ?? null;
+}
+
 async function insertMessage(
   supabase: SupabaseClient,
   chatId: string,
   role: "buyer" | "assistant" | "seller",
   text: string,
   createdAt: string,
+  createdAtFromAvito = false,
 ): Promise<boolean> {
-  if (await messageExists(supabase, chatId, role, text)) return false;
+  const existing = await findExistingMessage(supabase, chatId, role, text);
+  if (existing) {
+    // Реальное сообщение Авито могло быть раньше сохранено как черновик ИИ.
+    // Синхронизация подтверждает отправку и ставит время Авито.
+    const patch: Record<string, unknown> = {};
+    if (existing.status !== "sent") {
+      patch.status = "sent";
+      patch.send_error = null;
+      if (role !== "buyer") patch.role = "seller";
+    }
+    if (createdAtFromAvito) patch.created_at = createdAt;
+    if (Object.keys(patch).length) {
+      await supabase.from("messages").update(patch).eq("id", existing.id);
+    }
+    return false;
+  }
   const { error } = await supabase.from("messages").insert({
     chat_id: chatId,
     role,
     text,
     created_at: createdAt,
+    status: "sent",
   });
   return !error;
 }
@@ -533,7 +591,7 @@ Deno.serve(async (req: Request) => {
       const realMessages = messages.filter((message) => !isSystemMessage(message, participantIds));
       const realWithText = realMessages.filter((message) => extractText(message.content).trim());
       const realLastMsg = realWithText.length
-        ? realWithText.reduce((a, b) => ((b.created ?? 0) >= (a.created ?? 0) ? b : a))
+        ? realWithText.reduce((a, b) => (createdSortValue(b.created) >= createdSortValue(a.created) ? b : a))
         : chat.last_message && !isSystemMessage(chat.last_message, participantIds)
           ? chat.last_message
           : null;
@@ -584,7 +642,7 @@ Deno.serve(async (req: Request) => {
       }
 
       const actualLast = messages.length
-        ? messages.reduce((a, b) => ((b.created ?? 0) >= (a.created ?? 0) ? b : a))
+        ? messages.reduce((a, b) => (createdSortValue(b.created) >= createdSortValue(a.created) ? b : a))
         : chat.last_message ?? null;
       const actualLastIsSystem = isSystemMessage(actualLast, participantIds);
       const candidateText = realLastMsg?.direction === "in" ? extractText(realLastMsg.content).trim() : "";
@@ -631,12 +689,21 @@ Deno.serve(async (req: Request) => {
         });
       }
 
-      for (const message of realMessages) {
+      const orderedMessages = [...realMessages].sort(
+        (a, b) => createdSortValue(a.created) - createdSortValue(b.created),
+      );
+      // API Авито отдаёт новые сообщения первыми. Если время не пришло,
+      // разворачиваем, чтобы в базе и в чате порядок был от старых к новым.
+      if (new Set(realMessages.map((message) => createdSortValue(message.created))).size <= 1) {
+        orderedMessages.reverse();
+      }
+      for (const message of orderedMessages) {
         const text = extractText(message.content).trim();
         if (!text) continue;
-        const role = message.direction === "out" ? "assistant" : "buyer";
-        const createdAt = avitoCreatedToIso(message.created) ?? new Date().toISOString();
-        if (await insertMessage(supabase, chatRow.id, role, text, createdAt)) importedMessages++;
+        const role = message.direction === "out" ? "seller" : "buyer";
+        const avitoAt = avitoCreatedToIso(message.created);
+        const createdAt = avitoAt ?? new Date().toISOString();
+        if (await insertMessage(supabase, chatRow.id, role, text, createdAt, Boolean(avitoAt))) importedMessages++;
       }
 
       const buyerName = resolveBuyerName(
@@ -665,9 +732,10 @@ Deno.serve(async (req: Request) => {
       }).eq("id", chatRow.id);
 
       if (aiCandidate && realLastMsg) {
-        const createdAt = avitoCreatedToIso(realLastMsg.created) ?? new Date().toISOString();
+        const avitoAt = avitoCreatedToIso(realLastMsg.created);
+        const createdAt = avitoAt ?? new Date().toISOString();
         // Входящее уже в базе до вызова ai-chat: он не должен вставлять его повторно.
-        const inserted = await insertMessage(supabase, chatRow.id, "buyer", candidateText, createdAt);
+        const inserted = await insertMessage(supabase, chatRow.id, "buyer", candidateText, createdAt, Boolean(avitoAt));
         if (inserted) importedMessages++;
         aiAttempts.set(chatRow.id, Date.now());
         const result = await callAiChat(chatRow.id, candidateText, true);

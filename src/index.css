@@ -50,6 +50,11 @@ body,
   padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 6rem);
 }
 
+/* Экран подменю: фиксированная шапка не должна перекрывать начало контента. */
+.app-main-with-header {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 4.5rem);
+}
+
 @layer components {
   .field {
     @apply w-full rounded-lg border border-[#3A3A3C] bg-[#2C2C2E] px-3 py-2 text-sm text-white outline-none transition-colors placeholder:text-[#8E8E93] focus:border-[#A855F7] focus:ring-2 focus:ring-[#A855F7]/30;

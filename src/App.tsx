@@ -10,6 +10,7 @@ import ListingsView from "@/views/ListingsView";
 import AiHubView from "@/views/AiHubView";
 import KnowledgeView from "@/views/KnowledgeView";
 import LeadsView from "@/views/LeadsView";
+import MessagesView from "@/views/MessagesView";
 import OrdersView from "@/views/OrdersView";
 import DemandView from "@/views/DemandView";
 import StatsView from "@/views/StatsView";
@@ -38,6 +39,7 @@ const menuGroups: { title: string; items: MenuItem[] }[] = [
       { id: "listings", label: "Мои объявления", icon: LayoutDashboard },
       { id: "manage", label: "Работа с объявлениями", icon: ClipboardList },
       { id: "chat", label: "Сообщения с ИИ", icon: MessageSquareText },
+      { id: "messages", label: "Все сообщения", icon: MessageCircle },
       { id: "orders", label: "Заказы и заявки", icon: PackageOpen },
       { id: "leads", label: "Лиды (заявки покупателей)", icon: UserCheck },
       { id: "waitlist", label: "Лист ожидания", icon: Users2 },
@@ -84,6 +86,7 @@ function tabView(id: string, onOpenProducts?: () => void): () => JSX.Element {
     case "manage": return ListingsView;
     case "products": return ProductsView;
     case "chat": return ChatView;
+    case "messages": return MessagesView;
     case "orders": return OrdersView;
     case "leads": return () => <LeadsView onOpenProducts={onOpenProducts} />;
     case "waitlist": return WaitlistView;

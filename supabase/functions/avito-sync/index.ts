@@ -27,6 +27,10 @@ import { corsPreflight, resolveCors } from "../_shared/cors.ts";
  * Служебные чаты (chat.type / chat_types / context.type = support/system/a2u)
  * не импортируются и не обновляются. Старые строки не удаляются.
  *
+ * Системные уведомления Авито (type=system, автор-система, текст про подписку
+ * с API мессенджера) не импортируются и не участвуют в last_message_text,
+ * unread_count и needs_attention. Обычные text/image/link/item сохраняются.
+ *
  * Автопилот: после импорта нового входящего (ровно один раз на чат за синк,
  * только при autopilot_enabled=true, без исходящего после него и не в closed)
  * вызывается ai-chat. Входящее вставляет сам ai-chat; avito-sync добивает его
@@ -132,6 +136,8 @@ function extractText(content?: AvitoMessageContent | null): string {
   if (content.item?.title) return content.item.title;
   if (content.link?.text) return content.link.text;
   if (content.link?.url) return content.link.url;
+  if (content.link?.preview?.title) return content.link.preview.title;
+  if (content.link?.preview?.description) return content.link.preview.description;
   if (content.location?.title) return content.location.title;
   if (content.location?.text) return content.location.text;
   if (content.image) return "Фото";
@@ -176,15 +182,45 @@ function pickItemImage(images?: { main?: Record<string, string> } | null): strin
   return Object.values(main).find(Boolean) ?? null;
 }
 
-function pickBuyer(chat: AvitoChat, sellerId: number): { name: string; avatarUrl: string | null } {
+type BuyerInfo = { id: number | null; name: string; avatarUrl: string | null };
+
+function pickBuyer(chat: AvitoChat, sellerId: number): BuyerInfo {
   const users = Array.isArray(chat.users)
     ? chat.users.filter((user): user is AvitoUser => Boolean(user) && typeof user === "object")
     : [];
   const buyer = users.find((user) => Number(user.id) !== sellerId);
+  const id = Number(buyer?.id);
   return {
+    id: Number.isFinite(id) && id > 0 ? id : null,
     name: (buyer?.name ?? "").trim(),
     avatarUrl: pickAvatar(buyer?.public_user_profile?.avatar),
   };
+}
+
+const SYSTEM_TEXT_RE = /подписк[а-яё]*[^.!?]{0,40}api[\s-]+мессенджера/i;
+
+/** Все участники чата + продавец: по ним отличаем системного автора. */
+function chatParticipantIds(chat: AvitoChat, sellerId: number): Set<number> {
+  const ids = new Set<number>([sellerId]);
+  for (const user of chat.users ?? []) {
+    const id = Number(user?.id);
+    if (Number.isFinite(id) && id > 0) ids.add(id);
+  }
+  return ids;
+}
+
+/** Системное уведомление Авито: не сохраняем, не показываем в превью, не считаем unread. */
+function isSystemMessage(message: AvitoMessage | null | undefined, participantIds: Set<number>): boolean {
+  if (!message) return false;
+  if ((message.type ?? "").toLowerCase() === "system") return true;
+  if (SYSTEM_TEXT_RE.test(extractText(message.content))) return true;
+  if (message.author_id != null && Number(message.author_id) === 0) return true;
+
+  const author = Number(message.author_id);
+  if (participantIds.size > 1 && Number.isFinite(author) && author > 0 && !participantIds.has(author)) {
+    return true;
+  }
+  return false;
 }
 
 const SERVICE_CHAT_TYPES = new Set(["support", "system", "service", "notification", "bot", "help", "a2u"]);
@@ -200,14 +236,25 @@ function isServiceChat(chat: AvitoChat): boolean {
   return types.some((type) => SERVICE_CHAT_TYPES.has(type.trim().toLowerCase()));
 }
 
-function buildMetadata(chat: AvitoChat, sellerId: number, messages: AvitoMessage[]): ChatMetadata {
-  const buyer = pickBuyer(chat, sellerId);
-  const withText = messages.filter((message) => extractText(message.content).trim());
-  const lastMsg = withText.length
-    ? withText.reduce((a, b) => ((b.created ?? 0) >= (a.created ?? 0) ? b : a))
+function buildMetadata(chat: AvitoChat, sellerId: number, buyer: BuyerInfo, messages: AvitoMessage[]): ChatMetadata {
+  // read — время прочтения собеседником. Для ✓✓ важен только фактический
+  // последний исходящий; системное/входящее последним → ✓, не ✓✓.
+  const participantIds = chatParticipantIds(chat, sellerId);
+  const actualLast = messages.length
+    ? messages.reduce((a, b) => ((b.created ?? 0) >= (a.created ?? 0) ? b : a))
     : chat.last_message ?? null;
-  const lastMessageAt = avitoCreatedToIso(lastMsg?.created) ?? avitoCreatedToIso(chat.updated);
-  const lastMessageRead = lastMsg?.direction === "out" && typeof lastMsg.read === "number" && lastMsg.read > 0;
+  const realMessages = messages.filter((message) => !isSystemMessage(message, participantIds));
+  const realWithText = realMessages.filter((message) => extractText(message.content).trim());
+  const realLast = realWithText.length
+    ? realWithText.reduce((a, b) => ((b.created ?? 0) >= (a.created ?? 0) ? b : a))
+    : chat.last_message && !isSystemMessage(chat.last_message, participantIds)
+      ? chat.last_message
+      : null;
+  const lastMessageAt = avitoCreatedToIso(realLast?.created) ?? null;
+  const lastMessageRead = !isSystemMessage(actualLast, participantIds)
+    && actualLast?.direction === "out"
+    && typeof actualLast.read === "number"
+    && actualLast.read > 0;
 
   return {
     buyerName: buyer.name,
@@ -216,9 +263,9 @@ function buildMetadata(chat: AvitoChat, sellerId: number, messages: AvitoMessage
     itemTitle: chat.context?.value?.title?.trim() || null,
     price: parsePrice(chat.context?.value?.price_string),
     itemImageUrl: pickItemImage(chat.context?.value?.images),
-    lastMessageText: extractText(lastMsg?.content).trim() || null,
+    lastMessageText: extractText(realLast?.content).trim() || null,
     lastMessageAt,
-    unreadCount: messages.filter((message) => message.direction === "in" && message.is_read === false).length,
+    unreadCount: realMessages.filter((message) => message.direction === "in" && message.is_read === false).length,
     lastMessageRead,
   };
 }
@@ -406,7 +453,8 @@ Deno.serve(async (req: Request) => {
       }
 
       const avitoChatId = chat.id;
-      const initialMetadata = buildMetadata(chat, avitoUserId, []);
+      const buyer = pickBuyer(chat, avitoUserId);
+      const initialMetadata = buildMetadata(chat, avitoUserId, buyer, []);
 
       const { data: foundChat } = await supabase
         .from("chats")
@@ -448,18 +496,23 @@ Deno.serve(async (req: Request) => {
       const messages: AvitoMessage[] = msgRes.ok
         ? ((msgRes.data as { messages?: AvitoMessage[] })?.messages ?? [])
         : [];
-      const metadata = buildMetadata(chat, avitoUserId, messages);
-      const withText = messages.filter((message) => extractText(message.content).trim());
-      const lastMsg = withText.length
-        ? withText.reduce((a, b) => ((b.created ?? 0) >= (a.created ?? 0) ? b : a))
-        : chat.last_message ?? null;
+      const messagesAvailable = msgRes.ok;
+      const metadata = buildMetadata(chat, avitoUserId, buyer, messages);
+      const participantIds = chatParticipantIds(chat, avitoUserId);
+      const realMessages = messages.filter((message) => !isSystemMessage(message, participantIds));
+      const realWithText = realMessages.filter((message) => extractText(message.content).trim());
+      const realLastMsg = realWithText.length
+        ? realWithText.reduce((a, b) => ((b.created ?? 0) >= (a.created ?? 0) ? b : a))
+        : chat.last_message && !isSystemMessage(chat.last_message, participantIds)
+          ? chat.last_message
+          : null;
 
       // «Требует ответа»: последнее входящее без ответа — ни на Авито, ни локально.
       let needsAttention: boolean | null = null;
-      if (lastMsg?.direction === "out") {
+      if (realLastMsg?.direction === "out") {
         needsAttention = false;
-      } else if (lastMsg?.direction === "in") {
-        const lastAt = avitoCreatedToIso(lastMsg.created);
+      } else if (realLastMsg?.direction === "in") {
+        const lastAt = avitoCreatedToIso(realLastMsg.created);
         if (lastAt) {
           const { data: answered } = await supabase
             .from("messages").select("id")
@@ -469,7 +522,7 @@ Deno.serve(async (req: Request) => {
             .limit(1);
           needsAttention = !(answered && answered.length);
         } else {
-          const lastText = extractText(lastMsg.content).trim();
+          const lastText = extractText(realLastMsg.content).trim();
           const { data: lastBuyerRow } = await supabase
             .from("messages").select("created_at")
             .eq("chat_id", chatRow.id)
@@ -492,7 +545,7 @@ Deno.serve(async (req: Request) => {
         }
       }
 
-      const candidateText = lastMsg?.direction === "in" ? extractText(lastMsg.content).trim() : "";
+      const candidateText = realLastMsg?.direction === "in" ? extractText(realLastMsg.content).trim() : "";
       const aiCandidate = Boolean(
         autopilotEnabled
         && needsAttention === true
@@ -501,8 +554,8 @@ Deno.serve(async (req: Request) => {
         && !(await messageExists(supabase, chatRow.id, "buyer", candidateText)),
       );
 
-      for (const message of messages) {
-        if (aiCandidate && message.id === lastMsg?.id) continue;
+      for (const message of realMessages) {
+        if (aiCandidate && message.id === realLastMsg?.id) continue;
         const text = extractText(message.content).trim();
         if (!text) continue;
         const role = message.direction === "out" ? "assistant" : "buyer";
@@ -523,17 +576,20 @@ Deno.serve(async (req: Request) => {
         price: metadata.price,
         item_image_url: metadata.itemImageUrl,
         buyer_avatar_url: metadata.buyerAvatarUrl,
-        last_message_text: metadata.lastMessageText,
-        last_message_at: metadata.lastMessageAt,
-        unread_count: metadata.unreadCount,
         buyer_online: metadata.buyerOnline,
-        last_message_read: metadata.lastMessageRead,
         updated_at: new Date().toISOString(),
+        // При сбое messages не обнуляем превью, счётчик и статус прочтения.
+        ...(messagesAvailable ? {
+          last_message_text: metadata.lastMessageText,
+          last_message_at: metadata.lastMessageAt,
+          unread_count: metadata.unreadCount,
+          last_message_read: metadata.lastMessageRead,
+        } : {}),
         ...(needsAttention !== null ? { needs_attention: needsAttention } : {}),
       }).eq("id", chatRow.id);
 
-      if (aiCandidate && lastMsg) {
-        const createdAt = avitoCreatedToIso(lastMsg.created) ?? new Date().toISOString();
+      if (aiCandidate && realLastMsg) {
+        const createdAt = avitoCreatedToIso(realLastMsg.created) ?? new Date().toISOString();
         const ok = await callAiChat(chatRow.id, candidateText);
         if (ok) aiReplies++;
         else aiErrors++;

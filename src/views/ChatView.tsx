@@ -7,6 +7,10 @@ import { Button } from "@/components/ui";
 
 const ESCALATION_WORDS = ["брак", "жалоб", "возврат", "скидк", "дешевле", "торг"];
 
+// Старые системные уведомления Авито могли попасть в messages до фикса импорта.
+// В превью их не показываем; новые avito-sync не сохраняет.
+const SYSTEM_PREVIEW_RE = /подписк[а-яё]*[^.!?]{0,40}api[\s-]+мессенджера/i;
+
 // Внутренний чат вкладки «ИИ» (Z.ai ассистент) — не диалог с покупателем.
 // Служебные чаты Авито отсекаются на импорте по API-типам, не по имени.
 const SYSTEM_CHAT_NAMES = [HUB_CHAT_NAME.toLowerCase()];
@@ -87,6 +91,7 @@ function ChatView() {
       .limit(600);
     const map: Record<string, LastInfo> = {};
     for (const row of (data ?? []) as Array<{ chat_id: string; role: string; text: string; created_at: string }>) {
+      if (SYSTEM_PREVIEW_RE.test(row.text)) continue;
       if (!map[row.chat_id]) map[row.chat_id] = { text: row.text, role: row.role, at: row.created_at };
     }
     setLastByChat(map);
@@ -387,8 +392,15 @@ function ChatView() {
             const last = lastByChat[chat.id];
             const itemTitle = chat.item_title || product?.name || "";
             const price = chat.price ?? product?.base_price ?? null;
-            const lastText = chat.last_message_text || last?.text || "Нет сообщений";
-            const time = formatTime(chat.last_message_at ?? last?.at ?? chat.updated_at);
+            const storedPreview = chat.last_message_text && !SYSTEM_PREVIEW_RE.test(chat.last_message_text)
+              ? chat.last_message_text
+              : "";
+            const lastText = storedPreview || last?.text || "Нет сообщений";
+            const time = formatTime(
+              storedPreview
+                ? chat.last_message_at ?? last?.at ?? chat.updated_at
+                : last?.at ?? chat.last_message_at ?? chat.updated_at,
+            );
             const isOut = last?.role === "assistant" || last?.role === "seller";
             const unread = Boolean(chat.needs_attention) || (chat.unread_count ?? 0) > 0;
             const read = chat.last_message_read === true;
@@ -414,10 +426,14 @@ function ChatView() {
                     </span>
                   </div>
                   {(itemTitle || price != null) && (
-                    <p className="text-[13px] text-[#8E8E93] truncate mt-0.5">
-                      {itemTitle}
-                      {price != null ? `${itemTitle ? " · " : ""}${Number(price).toLocaleString("ru-RU")} ₽` : ""}
-                    </p>
+                    <div className="flex items-center gap-1.5 mt-0.5 min-w-0 text-[13px] text-[#8E8E93]">
+                      {itemTitle && <span className="truncate">{itemTitle}</span>}
+                      {price != null && (
+                        <span className="shrink-0">
+                          {itemTitle ? "· " : ""}{Number(price).toLocaleString("ru-RU")} ₽
+                        </span>
+                      )}
+                    </div>
                   )}
                   <p className={`text-sm truncate mt-0.5 ${unread ? "text-white" : "text-[#8E8E93]"}`}>{lastText}</p>
                 </div>

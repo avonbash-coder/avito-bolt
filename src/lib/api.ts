@@ -142,6 +142,33 @@ export function getAutopilot() { return callFn<{ autopilot: boolean }>("ai-chat"
 /** Автопилот ИИ: включить/выключить автоматическую отправку ответов ИИ в Авито. */
 export function setAutopilot(enabled: boolean) { return callFn<{ autopilot: boolean }>("ai-chat", { action: "autopilot", enabled }); }
 
+/** Кандидат в лист ожидания, найденный сканированием чатов. */
+export type WaitlistCandidate = {
+  chatId: string;
+  buyerName: string;
+  product: string;
+  productId: string | null;
+  desired: string;
+  quote: string;
+  confidence: number;
+  avitoChatId: string | null;
+  contact: string;
+  alreadyExists: boolean;
+};
+
+export type WaitlistScanResult = {
+  candidates: WaitlistCandidate[];
+  scannedChats: number;
+  candidateChats: number;
+  existingCount: number;
+  aiErrors: number;
+};
+
+/** Сканирование уже загруженных чатов за 7 или 30 дней. Ничего не отправляет. */
+export function scanWaitlist(days: 7 | 30) {
+  return callFn<WaitlistScanResult>("scan-waitlist", { days });
+}
+
 // Настройки теперь читаются и сохраняются ТОЛЬКО через защищённую
 // функцию settings-api. Прямого доступа браузера к таблице settings нет
 // (RLS закрыт), секретных полей в настройках не существует — ключи живут

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCheck, ChevronLeft, Loader2, MoreVertical, Package, Plus, RefreshCw, Search, Send, Sparkles, StickyNote, Trash2 } from "lucide-react";
 import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate } from "@/lib/db";
-import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito } from "@/lib/api";
+import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT } from "@/lib/api";
 import { playEscalationSound, playNotificationSound } from "@/lib/sound";
 import { registerBackHandler } from "@/lib/back";
 import { Button } from "@/components/ui";
@@ -103,6 +103,21 @@ function ChatView() {
     supabase.from("products").select("*").order("name").then(({ data }) => setProducts(data ?? []));
     supabase.from("reply_templates").select("*").order("created_at").then(({ data }) => setTemplates(data ?? []));
   }, [refresh]);
+
+  // Страховка на случай, если Realtime не доставил событие: после каждого
+  // успешного автосинка перечитываем список и открытый диалог.
+  useEffect(() => {
+    const onSync = () => {
+      void refresh();
+      if (activeId) {
+        void loadMessages(activeId)
+          .then(setMessages)
+          .catch((e) => setError(e instanceof Error ? e.message : "Не удалось загрузить сообщения"));
+      }
+    };
+    window.addEventListener(AVITO_SYNC_EVENT, onSync);
+    return () => window.removeEventListener(AVITO_SYNC_EVENT, onSync);
+  }, [refresh, activeId]);
 
   // Автосинк живёт в App.tsx. Здесь только перечитываем список, когда
   // avito-sync обновил chats (Realtime), с небольшой задержкой.

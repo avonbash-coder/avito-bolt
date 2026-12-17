@@ -22,7 +22,7 @@ import AiToolsView from "@/views/AiToolsView";
 import SettingsView from "@/views/SettingsView";
 import ProductsView from "@/views/ProductsView";
 import { supabase } from "@/lib/db";
-import { syncAvito } from "@/lib/api";
+import { AVITO_SYNC_EVENT, syncAvito } from "@/lib/api";
 import { runBackHandlers } from "@/lib/back";
 
 type MenuItem = { id: string; label: string; icon: typeof LayoutDashboard };
@@ -397,12 +397,15 @@ function App() {
       if (alive) setUnread(count ?? 0);
     }
     void refresh();
+    const onSync = () => { void refresh(); };
+    window.addEventListener(AVITO_SYNC_EVENT, onSync);
     const channel = supabase
       .channel("nav-chats-unread")
       .on("postgres_changes", { event: "*", schema: "public", table: "chats" }, () => { void refresh(); })
       .subscribe();
     return () => {
       alive = false;
+      window.removeEventListener(AVITO_SYNC_EVENT, onSync);
       void supabase.removeChannel(channel);
     };
   }, []);

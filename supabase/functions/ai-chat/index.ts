@@ -325,7 +325,7 @@ Deno.serve(async (req: Request) => {
           text: replyText,
           status: fields.status,
           confidence: fields.confidence,
-          send_error: fields.sendError ?? null,
+          send_error: fields.sendError ? fields.sendError.slice(0, 500) : null,
           ...(fields.avitoMessageId ? { avito_message_id: fields.avitoMessageId } : {}),
         }).select("id").maybeSingle();
       if (saveErr) {
@@ -437,9 +437,25 @@ Deno.serve(async (req: Request) => {
               if (verdict === "numbers") needsAttention = true;
               else needsAttention = triggerEsc ? true : false;
             } catch (e) {
-              sendStatus = "failed";
-              sendError = `Ответ ИИ не ушёл в Авито: ${e instanceof Error ? e.message : "ошибка отправки"}. Сохранён черновиком — отправьте вручную.`;
-              messageId = await insertAssistantRow({ status: "failed", confidence, sendError });
+              const err = e as { httpStatus?: number; providerBody?: string; providerMessage?: string };
+              const avitoStatus = err?.httpStatus;
+              const errorText = (err?.providerBody || err?.providerMessage || (e instanceof Error ? e.message : "ошибка отправки")).slice(0, 500);
+              const isBadRequest = avitoStatus === 400;
+              sendStatus = isBadRequest ? "draft" : "failed";
+              sendError = isBadRequest
+                ? `Авито вернуло 400: ${errorText}. Ответ сохранён черновиком — проверьте текст и отправьте вручную.`
+                : `Ответ ИИ не ушёл в Авито: ${e instanceof Error ? e.message : "ошибка отправки"}. Сохранён черновиком — отправьте вручную.`;
+              try {
+                messageId = await insertAssistantRow({ status: sendStatus, confidence, sendError: errorText });
+              } catch (saveError) {
+                console.error("[ai-chat] failed to save send_error", {
+                  message: saveError instanceof Error ? saveError.message : String(saveError),
+                });
+              }
+              console.error("[ai-chat] Avito send failed", {
+                httpStatus: avitoStatus ?? null,
+                error: errorText,
+              });
               needsAttention = true;
               escalated = true;
             }

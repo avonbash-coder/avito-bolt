@@ -16,7 +16,28 @@ export type ProductVariant = { id: string; product_id: string; size: string; col
 // диалогов через карточку «✨ Обучить Z.ai этому ответу?». Колонку добавляет
 // миграция 20261215130000_knowledge_source.sql; до её применения поле undefined.
 export type KnowledgeItem = { id: string; product_id: string | null; question: string; answer: string; source?: "manual" | "chat"; created_at: string };
-export type Chat = { id: string; product_id: string | null; buyer_name: string; status: "active" | "lead" | "closed"; avito_chat_id: string | null; needs_attention: boolean; created_at: string; updated_at: string };
+// Поля item_* / last_message_* / unread_count / buyer_online добавляет
+// миграция 20261216120000_chats_avito_ui.sql и заполняет avito-sync.
+// До миграции они undefined — интерфейс использует fallback.
+export type Chat = {
+  id: string;
+  product_id: string | null;
+  buyer_name: string;
+  status: "active" | "lead" | "closed";
+  avito_chat_id: string | null;
+  needs_attention: boolean;
+  item_title?: string | null;
+  price?: number | null;
+  item_image_url?: string | null;
+  buyer_avatar_url?: string | null;
+  last_message_text?: string | null;
+  last_message_at?: string | null;
+  unread_count?: number | null;
+  buyer_online?: boolean | null;
+  last_message_read?: boolean | null;
+  created_at: string;
+  updated_at: string;
+};
 // status/avito_message_id — этап 1 (миграция 20261216100000): 'draft' — черновик,
 // 'pending' — в момент отправки, 'sent' — ушло в Авито (avito_message_id
 // присвоен Авито, уникален — дубликаты исключены), 'failed' — сбой отправки.

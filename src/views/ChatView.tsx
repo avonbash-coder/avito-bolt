@@ -3,6 +3,7 @@ import { AlertTriangle, Check, CheckCheck, ChevronLeft, Loader2, MoreVertical, P
 import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate } from "@/lib/db";
 import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito } from "@/lib/api";
 import { playEscalationSound, playNotificationSound } from "@/lib/sound";
+import { registerBackHandler } from "@/lib/back";
 import { Button } from "@/components/ui";
 
 const ESCALATION_WORDS = ["брак", "жалоб", "возврат", "скидк", "дешевле", "торг"];
@@ -172,11 +173,20 @@ function ChatView() {
     setEscalatedNow(false);
   }
 
-  function backToList() {
+  const backToList = useCallback(() => {
     setActiveId(null);
     setMessages([]);
     void refresh();
-  }
+  }, [refresh]);
+
+  // Android «Назад» в открытом диалоге возвращает к списку чатов, а не из вкладки.
+  useEffect(() => {
+    if (!activeId) return;
+    return registerBackHandler(() => {
+      backToList();
+      return true;
+    });
+  }, [activeId, backToList]);
 
   async function newChat() {
     const { data } = await supabase.from("chats").insert({ buyer_name: "Новый покупатель", product_id: products[0]?.id ?? null }).select().maybeSingle();

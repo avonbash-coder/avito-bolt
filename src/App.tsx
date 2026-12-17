@@ -23,6 +23,7 @@ import SettingsView from "@/views/SettingsView";
 import ProductsView from "@/views/ProductsView";
 import { supabase } from "@/lib/db";
 import { syncAvito } from "@/lib/api";
+import { runBackHandlers } from "@/lib/back";
 
 type MenuItem = { id: string; label: string; icon: typeof LayoutDashboard };
 type Tab = "home" | "chats" | "stock" | "ai" | "profile";
@@ -309,6 +310,7 @@ function App() {
 
       try {
         const handle = await CapacitorApp.addListener("backButton", () => {
+          if (runBackHandlers()) return;
           if (navDepth.current > 0) {
             window.history.back();
             return;
@@ -438,7 +440,7 @@ function App() {
   return (
     <div className="min-h-screen bg-black text-white flex justify-center">
       <div className="w-full max-w-md flex flex-col min-h-screen relative">
-        <main className="flex-1 overflow-y-auto p-4 app-main">
+        <main className={`flex-1 overflow-y-auto p-4 app-main${menuItem ? " app-main-with-header" : ""}`}>
           {menuItem ? (() => { const View = tabView(menuItem); return <View />; })()
             : tab === "home" ? <HomeScreen onOpenChats={() => selectTab("chats")} onOpen={openMenu} />
             : tab === "chats" ? <ChatView />

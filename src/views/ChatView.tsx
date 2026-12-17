@@ -484,10 +484,16 @@ function ChatView() {
               {/* Статус доставки (пункт 6.1): черновик/сбой видны только для
                   исходящих в чатах, привязанных к Авито. */}
               {message.role !== "buyer" && current?.avito_chat_id && message.status === "draft" && (
-                <span className="block text-[10px] text-[#1C1C1E]/80 mt-1 opacity-90">черновик — покупателю не отправлено</span>
+                <span className="block text-[10px] text-[#1C1C1E]/80 mt-1 opacity-90">
+                  черновик — покупателю не отправлено
+                  {message.send_error ? `: ${message.send_error}` : ""}
+                </span>
               )}
               {message.role !== "buyer" && current?.avito_chat_id && message.status === "failed" && (
-                <span className="block text-[10px] text-white/80 mt-1">не отправлено — ошибка Авито</span>
+                <span className="block text-[10px] text-white/80 mt-1">
+                  не отправлено — ошибка Авито
+                  {message.send_error ? `: ${message.send_error}` : ""}
+                </span>
               )}
             </div>
           </div>

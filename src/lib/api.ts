@@ -64,8 +64,8 @@ export type ChatReplyResult = {
   confidence: number | null;
   escalated: boolean;
   /** sent — ушло покупателю в Авито; local — тестовый чат; draft — автопилот
-   *  выключен; blocked — стоп-слово (6.2); quiet_hours / rate_limited —
-   *  лимиты этапа 1; failed — сбой Авито; skipped — режим вкладки «ИИ». */
+   *  выключен; blocked — стоп-слово/контакты/ссылки (6.2); quiet_hours /
+   *  rate_limited — лимиты этапа 1; failed — сбой Авито; skipped — режим «ИИ». */
   sendStatus?: "sent" | "local" | "draft" | "blocked" | "quiet_hours" | "rate_limited" | "failed" | "skipped";
   /** Только при sendStatus "quiet_hours": секунд до окончания тихих часов (6.3). */
   retry_after_s?: number;
@@ -76,7 +76,7 @@ export type ChatReplyResult = {
 
 export function askAnalytics(question: string) { return callFn<{ answer: string }>("ai-analytics", { question, mode: "analytics" }); }
 export function generateListing(productId: string, variantIds?: string[]) { return callFn<{ title: string; body: string }>("generate-listing", { productId, variantIds }); }
-/** Результат avito-sync. ai* — best-effort ответы автопилота на новые входящие. */
+/** Результат avito-sync. ai* — best-effort ответы автопилота на последние входящие без ответа. */
 export type AvitoSyncResult = {
   importedChats: number;
   importedMessages: number;

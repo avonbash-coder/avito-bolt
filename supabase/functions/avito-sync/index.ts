@@ -31,10 +31,12 @@ import { corsPreflight, resolveCors } from "../_shared/cors.ts";
  * с API мессенджера) не импортируются и не участвуют в last_message_text,
  * unread_count и needs_attention. Обычные text/image/link/item сохраняются.
  *
- * Автопилот: после импорта нового входящего (ровно один раз на чат за синк,
- * только при autopilot_enabled=true, без исходящего после него и не в closed)
- * вызывается ai-chat. Входящее вставляет сам ai-chat; avito-sync добивает его
- * дедупликацией, поэтому дублей нет.
+ * Автопилот: если последнее реальное сообщение — входящее и после него нет
+ * исходящего, при autopilot_enabled=true вызывается ai-chat. Системные
+ * уведомления не считаются последним сообщением. Входящее импортируется
+ * avito-sync до вызова, ai-chat получает skipBuyerInsert=true — дублей нет.
+ * Уже импортированное входящее без ответа догоняется; при сбое ai-chat
+ * действует 10-минутный cooldown. В логи пишутся call/skip и причина.
  */
 
 function jsonResponse(payload: unknown, status = 200, cors: Record<string, string> = {}) {
@@ -225,6 +227,10 @@ function isSystemMessage(message: AvitoMessage | null | undefined, participantId
 
 const SERVICE_CHAT_TYPES = new Set(["support", "system", "service", "notification", "bot", "help", "a2u"]);
 
+// Не долбим ai-chat каждые 45 секунд, если он упал/не сохранил ответ.
+const AI_RETRY_COOLDOWN_MS = 10 * 60_000;
+const aiAttempts = new Map<string, number>();
+
 /** Служебный чат только по полям API, без эвристик по имени. */
 function isServiceChat(chat: AvitoChat): boolean {
   const types: string[] = [];
@@ -234,6 +240,11 @@ function isServiceChat(chat: AvitoChat): boolean {
   else if (typeof chat.chat_types === "string") types.push(chat.chat_types);
   if (typeof chat.context?.type === "string") types.push(chat.context.type);
   return types.some((type) => SERVICE_CHAT_TYPES.has(type.trim().toLowerCase()));
+}
+
+/** Ответ реально ушёл: imported/sent. Черновик и ошибка ответом не считаются. */
+function hasSentReply(rows: Array<{ status?: string | null }> | null | undefined): boolean {
+  return (rows ?? []).some((row) => row.status !== "draft" && row.status !== "failed" && row.status !== "pending");
 }
 
 function buildMetadata(chat: AvitoChat, sellerId: number, buyer: BuyerInfo, messages: AvitoMessage[]): ChatMetadata {
@@ -318,27 +329,22 @@ async function insertMessage(
   return !error;
 }
 
-/** ai-chat вставляет входящее с текущим временем — возвращаем время Авито. */
-async function alignBuyerMessageTime(supabase: SupabaseClient, chatId: string, text: string, createdAt: string) {
-  const { data } = await supabase
-    .from("messages").select("id")
-    .eq("chat_id", chatId)
-    .eq("role", "buyer")
-    .eq("text", text)
-    .order("created_at", { ascending: false })
-    .limit(1);
-  const id = data?.[0]?.id;
-  if (id) await supabase.from("messages").update({ created_at: createdAt }).eq("id", id);
-}
-
-/** Best-effort вызов ai-chat. Секреты не логируются. */
-async function callAiChat(chatId: string, message: string): Promise<boolean> {
+/** Best-effort вызов ai-chat. Секреты и текст сообщения не логируются. */
+async function callAiChat(
+  chatId: string,
+  message: string,
+  skipBuyerInsert: boolean,
+): Promise<{ ok: boolean; status: number | null }> {
   const supabaseUrl = Deno.env.get("SUPABASE_URL");
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   const appSecret = Deno.env.get("APP_SHARED_SECRET");
-  if (!supabaseUrl || !serviceKey || !appSecret) return false;
+  if (!supabaseUrl || !serviceKey || !appSecret) {
+    console.warn("[avito-sync] ai-chat skipped: function env is incomplete");
+    return { ok: false, status: null };
+  }
 
   try {
+    console.log("[avito-sync] ai-chat POST", { chatId, skipBuyerInsert });
     const response = await fetch(`${supabaseUrl}/functions/v1/ai-chat`, {
       method: "POST",
       headers: {
@@ -347,12 +353,26 @@ async function callAiChat(chatId: string, message: string): Promise<boolean> {
         apikey: serviceKey,
         "X-App-Secret": appSecret,
       },
-      body: JSON.stringify({ chatId, message }),
+      body: JSON.stringify({ chatId, message, skipBuyerInsert }),
       signal: AbortSignal.timeout(25_000),
     });
-    return response.ok;
-  } catch {
-    return false;
+    const payload = await response.json().catch(() => null) as Record<string, unknown> | null;
+    console.log("[avito-sync] ai-chat response", {
+      chatId,
+      status: response.status,
+      sendStatus: typeof payload?.sendStatus === "string" ? payload.sendStatus : null,
+      confidence: typeof payload?.confidence === "number" ? payload.confidence : null,
+      sent: payload?.sent === true,
+      sendError: typeof payload?.sendError === "string" ? payload.sendError.slice(0, 300) : null,
+      error: typeof payload?.error === "string" ? payload.error.slice(0, 300) : null,
+    });
+    return { ok: response.ok, status: response.status };
+  } catch (error) {
+    console.warn("[avito-sync] ai-chat request failed", {
+      chatId,
+      error: error instanceof Error ? error.name : "unknown",
+    });
+    return { ok: false, status: null };
   }
 }
 
@@ -440,6 +460,13 @@ Deno.serve(async (req: Request) => {
       chats = ((res.data as { chats?: AvitoChat[] })?.chats ?? []);
     }
 
+    console.log("[avito-sync] start", {
+      chats: chats.length,
+      autopilotEnabled,
+      settingsOk: !settingsError,
+      chatFilter: chatIdFilter ?? null,
+    });
+
     let importedChats = 0;
     let importedMessages = 0;
     let skippedServiceChats = 0;
@@ -449,6 +476,10 @@ Deno.serve(async (req: Request) => {
     for (const chat of chats) {
       if (isServiceChat(chat)) {
         skippedServiceChats++;
+        console.log("[avito-sync] service chat skipped", {
+          avitoChatId: chat.id,
+          chatType: chat.type ?? null,
+        });
         continue;
       }
 
@@ -507,20 +538,25 @@ Deno.serve(async (req: Request) => {
           ? chat.last_message
           : null;
 
-      // «Требует ответа»: последнее входящее без ответа — ни на Авито, ни локально.
+      // «Требует ответа»: последнее входящее без отправленного ответа.
+      // Черновик/ошибка — это не ответ: бейдж сохраняем, ai-chat не дублируем.
       let needsAttention: boolean | null = null;
+      let hasAnyAnswer = false;
+      let hasSentAnswer = false;
       if (realLastMsg?.direction === "out") {
         needsAttention = false;
       } else if (realLastMsg?.direction === "in") {
         const lastAt = avitoCreatedToIso(realLastMsg.created);
         if (lastAt) {
           const { data: answered } = await supabase
-            .from("messages").select("id")
+            .from("messages").select("id, status")
             .eq("chat_id", chatRow.id)
             .in("role", ["assistant", "seller"])
             .gt("created_at", lastAt)
-            .limit(1);
-          needsAttention = !(answered && answered.length);
+            .limit(20);
+          hasAnyAnswer = Boolean(answered?.length);
+          hasSentAnswer = hasSentReply(answered);
+          needsAttention = !hasSentAnswer;
         } else {
           const lastText = extractText(realLastMsg.content).trim();
           const { data: lastBuyerRow } = await supabase
@@ -533,29 +569,69 @@ Deno.serve(async (req: Request) => {
           const buyerAt = lastBuyerRow?.[0]?.created_at;
           if (buyerAt) {
             const { data: answered } = await supabase
-              .from("messages").select("id")
+              .from("messages").select("id, status")
               .eq("chat_id", chatRow.id)
               .in("role", ["assistant", "seller"])
               .gt("created_at", buyerAt)
-              .limit(1);
-            needsAttention = !(answered && answered.length);
+              .limit(20);
+            hasAnyAnswer = Boolean(answered?.length);
+            hasSentAnswer = hasSentReply(answered);
+            needsAttention = !hasSentAnswer;
           } else {
             needsAttention = true;
           }
         }
       }
 
+      const actualLast = messages.length
+        ? messages.reduce((a, b) => ((b.created ?? 0) >= (a.created ?? 0) ? b : a))
+        : chat.last_message ?? null;
+      const actualLastIsSystem = isSystemMessage(actualLast, participantIds);
       const candidateText = realLastMsg?.direction === "in" ? extractText(realLastMsg.content).trim() : "";
-      const aiCandidate = Boolean(
-        autopilotEnabled
-        && needsAttention === true
-        && candidateText
-        && chatRow.status !== "closed"
-        && !(await messageExists(supabase, chatRow.id, "buyer", candidateText)),
-      );
+      const candidateExistedBefore = candidateText
+        ? await messageExists(supabase, chatRow.id, "buyer", candidateText)
+        : false;
+      const realLastAt = avitoCreatedToIso(realLastMsg?.created);
+      const lastAttemptAt = aiAttempts.get(chatRow.id) ?? 0;
+      const withinCooldown = candidateExistedBefore
+        && lastAttemptAt > (realLastAt ? new Date(realLastAt).getTime() : 0)
+        && Date.now() - lastAttemptAt < AI_RETRY_COOLDOWN_MS;
+
+      let aiSkipReason: string | null = null;
+      let aiCandidate = false;
+      if (!autopilotEnabled) aiSkipReason = "autopilot_disabled";
+      else if (!realLastMsg) aiSkipReason = "no_real_last_message";
+      else if (realLastMsg.direction !== "in") aiSkipReason = `last_message_${realLastMsg.direction ?? "unknown"}`;
+      else if (hasSentAnswer) aiSkipReason = "already_answered";
+      else if (hasAnyAnswer) aiSkipReason = "draft_waiting_seller";
+      else if (!candidateText) aiSkipReason = "empty_message_text";
+      else if (chatRow.status === "closed") aiSkipReason = "chat_closed";
+      else if (withinCooldown) aiSkipReason = "ai_cooldown";
+      else aiCandidate = true;
+
+      // Логируем входящие и системные последними — именно там решается автопилот.
+      if (realLastMsg?.direction === "in" || actualLastIsSystem) {
+        console.log(`[avito-sync] ai-chat ${aiCandidate ? "call" : "skip"}`, {
+          localChatId: chatRow.id,
+          avitoChatId,
+          autopilotEnabled,
+          chatStatus: chatRow.status,
+          actualLastType: actualLast?.type ?? null,
+          actualLastDirection: actualLast?.direction ?? null,
+          actualLastIsSystem,
+          realLastType: realLastMsg?.type ?? null,
+          realLastDirection: realLastMsg?.direction ?? null,
+          realLastAt,
+          needsAttention,
+          hasAnyAnswer,
+          hasSentAnswer,
+          candidateExistedBefore,
+          cooldown: withinCooldown,
+          reason: aiSkipReason,
+        });
+      }
 
       for (const message of realMessages) {
-        if (aiCandidate && message.id === realLastMsg?.id) continue;
         const text = extractText(message.content).trim();
         if (!text) continue;
         const role = message.direction === "out" ? "assistant" : "buyer";
@@ -590,14 +666,13 @@ Deno.serve(async (req: Request) => {
 
       if (aiCandidate && realLastMsg) {
         const createdAt = avitoCreatedToIso(realLastMsg.created) ?? new Date().toISOString();
-        const ok = await callAiChat(chatRow.id, candidateText);
-        if (ok) aiReplies++;
-        else aiErrors++;
-
-        // ai-chat вставляет входящее сам; если не смог — вставляем здесь.
+        // Входящее уже в базе до вызова ai-chat: он не должен вставлять его повторно.
         const inserted = await insertMessage(supabase, chatRow.id, "buyer", candidateText, createdAt);
         if (inserted) importedMessages++;
-        else if (ok) await alignBuyerMessageTime(supabase, chatRow.id, candidateText, createdAt);
+        aiAttempts.set(chatRow.id, Date.now());
+        const result = await callAiChat(chatRow.id, candidateText, true);
+        if (result.ok) aiReplies++;
+        else aiErrors++;
       }
     }
 

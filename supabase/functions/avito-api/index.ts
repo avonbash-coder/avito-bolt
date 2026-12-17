@@ -1,6 +1,6 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { corsPreflight, resolveCors } from "../_shared/cors.ts";
-import { acquireSetPriceSlot, inQuietHours, quietHoursRetryAfterSec, waitForMessageSlot } from "../_shared/rate-limit.ts";
+import { acquireSetPriceSlot, waitForMessageSlot } from "../_shared/rate-limit.ts";
 import { prepareMessageText } from "../_shared/message-text.ts";
 
 /*
@@ -32,10 +32,9 @@ import { prepareMessageText } from "../_shared/message-text.ts";
  *   - sendMessage — реальная отправка сообщения продавца в Авито
  *     (метод /messenger/v1) + запись в messages (role 'seller',
  *     avito_message_id, status 'sent', дедупликация по avito_message_id)
- *     + гашение needs_attention; лимиты: 5 сообщений/мин, интервал
- *     8–25 с (джиттер, короткая пауза ждётся на сервере), тихие часы
- *     23:00–08:00 → HTTP 429 с retry_after_s; сбои Авито 429/5xx —
- *     один автоповтор;
+ *     + гашение needs_attention; ручная отправка: 20 сообщений/мин,
+ *     интервал 2–3 с (джиттер, короткая пауза ждётся на сервере),
+ *     без тихих часов; сбои Авито 429/5xx — один автоповтор;
  *   - setPrice — отдельный бакет лимита (6/мин, интервал 3 с).
  */
 
@@ -259,12 +258,12 @@ type SupabaseClient = any;
 /**
  * sendMessage (пункт 6.1): реальная отправка сообщения продавца в Авито.
  *   body: { action: "sendMessage", chatId: <uuid локального чата | avito_chat_id>, text }
- * Порядок: тихие часы → лимит (5/мин, джиттер 8–25 с) → отправка в Авито
+ * Порядок: лимит ручной отправки (20/мин, джиттер 2–3 с) → отправка в Авито
  * (с автоповтором 429/5xx) → запись в messages (role 'seller',
  * avito_message_id, status 'sent', дедупликация по avito_message_id) →
  * обновление chats (updated_at, needs_attention=false).
  * Локальный чат без avito_chat_id → просто запись в messages (status 'sent').
- * Ошибки лимитов/тихих часов — HTTP 429 с retry_after_s.
+ * Ошибки лимитов — HTTP 429 с retry_after_s.
  */
 async function dispatchSendMessage(
   ctx: { token: string; key: string },
@@ -318,30 +317,19 @@ async function dispatchSendMessage(
     return jsonResponse({ data: { sent: false, local: true, messageId: saved?.id ?? null } }, 200, cors);
   }
 
-  // Тихие часы 23:00–08:00 (пункт 6.3): отправка запрещена, текст не теряется.
-  if (inQuietHours()) {
-    return jsonResponse({
-      error: "Тихие часы (23:00–08:00): отправка сообщений покупателям в Авито приостановлена. Отправьте сообщение утром.",
-      httpStatus: 429,
-      quietHours: true,
-      retry_after_s: quietHoursRetryAfterSec(),
-      hint: "Окно 23:00–08:00 защищает аккаунт от ночных рассылок. Сообщение не отправлено и не записано — текст сохраняется в поле ввода приложения.",
-    }, 429, cors);
-  }
-
-  // Лимит: 5 сообщений/мин, интервал 8–25 с (джиттер). Короткую паузу
-  // (до 30 с) ждём прямо здесь, чтобы «пачка» не уходила в Авито мгновенно.
-  const slot = await waitForMessageSlot(supabase, 30_000);
+  // Ручная отправка работает всегда, включая ночь. Лимит: 20 сообщений/мин,
+  // интервал 2–3 с (джиттер). Короткую паузу (до 30 с) ждём здесь.
+  const slot = await waitForMessageSlot(supabase, 30_000, "manual");
   if (!slot.ok) {
     const d = slot.decision;
     return jsonResponse({
       error: d.reason === "rate_limit"
-        ? "Лимит отправки сообщений (5 в минуту) исчерпан — подождите немного и повторите."
-        : "Отправка сейчас невозможна: предыдущее сообщение ушло только что (интервал между сообщениями 8–25 секунд).",
+        ? "Лимит ручной отправки (20 в минуту) исчерпан — подождите немного и повторите."
+        : "Отправка сейчас невозможна: предыдущее сообщение ушло только что (интервал между ручными сообщениями 2–3 секунды).",
       httpStatus: 429,
       rateLimited: true,
-      retry_after_s: d.retryAfterSec ?? Math.ceil((d.waitMs ?? 5000) / 1000),
-      hint: "Помощник отправляет не больше 5 сообщений в минуту и держит паузу 8–25 секунд между сообщениями — как живой продавец. Скоро слот освободится, повторите отправку.",
+      retry_after_s: d.retryAfterSec ?? Math.ceil((d.waitMs ?? 3000) / 1000),
+      hint: "Ручная отправка: до 20 сообщений в минуту и пауза 2–3 секунды между сообщениями. Тихие часы на ручную отправку не действуют.",
     }, 429, cors);
   }
 

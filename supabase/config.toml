@@ -40,3 +40,6 @@ verify_jwt = false
 
 [functions.ai-keys-api]
 verify_jwt = false
+
+[functions.scan-waitlist]
+verify_jwt = false

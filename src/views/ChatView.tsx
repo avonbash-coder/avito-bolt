@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, CheckCheck, ChevronLeft, Loader2, MoreVertical, Package, Plus, RefreshCw, Search, Send, Sparkles, StickyNote, Trash2 } from "lucide-react";
+import { AlertTriangle, Check, CheckCheck, ChevronLeft, Loader2, MoreVertical, Package, Plus, RefreshCw, ScanSearch, Search, Send, Sparkles, StickyNote, Trash2, X } from "lucide-react";
 import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate } from "@/lib/db";
-import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT } from "@/lib/api";
+import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT, scanWaitlist, type WaitlistCandidate } from "@/lib/api";
 import { playEscalationSound, playNotificationSound } from "@/lib/sound";
 import { registerBackHandler } from "@/lib/back";
 import { Button } from "@/components/ui";
@@ -71,6 +71,123 @@ function ChatThumb({ chat }: { chat: Chat }) {
   );
 }
 
+type ScanMeta = { scannedChats: number; candidateChats: number; existingCount: number; aiErrors: number };
+
+function scanCandidateKey(candidate: WaitlistCandidate): string {
+  return `${candidate.chatId}:${candidate.desired}`;
+}
+
+function ScanWaitlistSheet({
+  open, days, onDays, scanning, error, candidates, meta, added, addingKey,
+  onScan, onAdd, onSkip, onClose,
+}: {
+  open: boolean;
+  days: 7 | 30;
+  onDays: (days: 7 | 30) => void;
+  scanning: boolean;
+  error: string;
+  candidates: WaitlistCandidate[];
+  meta: ScanMeta | null;
+  added: Set<string>;
+  addingKey: string | null;
+  onScan: () => void;
+  onAdd: (candidate: WaitlistCandidate) => void;
+  onSkip: (candidate: WaitlistCandidate) => void;
+  onClose: () => void;
+}) {
+  if (!open) return null;
+  return (
+    <div className="fixed inset-0 z-50 bg-black/70 flex items-end sm:items-center justify-center p-3" onClick={onClose}>
+      <div
+        className="w-full max-w-md max-h-[88vh] overflow-y-auto rounded-3xl bg-[#1C1C1E] border border-[#2C2C2E] p-4 space-y-4"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <p className="text-lg font-semibold text-white flex items-center gap-2">
+              <ScanSearch className="w-5 h-5 text-[#A855F7]" /> Сканировать чаты
+            </p>
+            <p className="text-xs text-[#8E8E93] mt-1">
+              Найду заявки в лист ожидания по уже загруженным чатам. Покупателям ничего не отправляется.
+            </p>
+          </div>
+          <button onClick={onClose} aria-label="Закрыть" title="Закрыть" className="text-[#8E8E93] hover:text-white shrink-0">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="flex gap-2">
+          {[7, 30].map((value) => (
+            <button
+              key={value}
+              type="button"
+              disabled={scanning}
+              onClick={() => onDays(value as 7 | 30)}
+              className={`px-4 py-1.5 rounded-full text-sm transition-colors disabled:opacity-50 ${days === value ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93]"}`}
+            >
+              {value} дней
+            </button>
+          ))}
+        </div>
+
+        <Button variant="primary" onClick={onScan} disabled={scanning} className="w-full">
+          {scanning ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <ScanSearch className="w-4 h-4 inline mr-2" />}
+          {scanning ? "Сканирую…" : "Начать сканирование"}
+        </Button>
+
+        {error && <p className="rounded-xl bg-[#3A1C1C] text-[#FF6B5E] p-3 text-sm">{error}</p>}
+        {scanning && <p className="text-xs text-[#8E8E93] text-center">Это может занять до минуты — не закрывайте приложение.</p>}
+
+        {meta && (
+          <p className="text-xs text-[#8E8E93]">
+            Проверено чатов: {meta.scannedChats} · кандидатов: {meta.candidateChats}
+            {meta.existingCount ? ` · уже в листе: ${meta.existingCount}` : ""}
+            {meta.aiErrors ? ` · ошибок ИИ: ${meta.aiErrors}` : ""}
+          </p>
+        )}
+
+        {!scanning && meta && candidates.length === 0 && (
+          <p className="rounded-xl bg-[#2C2C2E] p-3 text-sm text-[#8E8E93] text-center">Новых заявок не найдено.</p>
+        )}
+
+        {candidates.map((candidate) => {
+          const key = scanCandidateKey(candidate);
+          const isAdded = added.has(key);
+          return (
+            <div key={key} className="rounded-2xl bg-[#2C2C2E] p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="font-semibold text-white text-sm">{candidate.buyerName}</p>
+                <span className="text-[10px] text-[#8E8E93]">{Math.round(candidate.confidence * 100)}%</span>
+              </div>
+              <p className="text-xs text-[#8E8E93]">
+                {candidate.product || "Товар не определён"}
+                {candidate.desired ? ` · ${candidate.desired}` : ""}
+              </p>
+              {candidate.quote && <p className="text-xs text-white/80">«{candidate.quote}»</p>}
+              <div className="flex items-center gap-2">
+                {candidate.alreadyExists ? (
+                  <span className="px-4 py-2 rounded-full text-sm bg-[#0F2B1D] text-[#00D26A]">Уже в листе</span>
+                ) : isAdded ? (
+                  <span className="px-4 py-2 rounded-full text-sm bg-[#0F2B1D] text-[#00D26A] flex items-center gap-1.5">
+                    <Check className="w-4 h-4" /> Добавлено
+                  </span>
+                ) : (
+                  <Button variant="primary" onClick={() => onAdd(candidate)} disabled={addingKey === key}>
+                    {addingKey === key ? "Добавляю…" : "Добавить"}
+                  </Button>
+                )}
+                {!candidate.alreadyExists && !isAdded && (
+                  <Button variant="secondary" onClick={() => onSkip(candidate)}>Пропустить</Button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function ChatView() {
   const [chats, setChats] = useState<Chat[]>([]);
   const [lastByChat, setLastByChat] = useState<Record<string, LastInfo>>({});
@@ -93,6 +210,14 @@ function ChatView() {
   // Автопилот ИИ (пункт 6.3): null — ещё не загрузили. Выключенный автопилот —
   // ответы ИИ остаются черновиками и не уходят покупателям в Авито.
   const [autopilot, setAutopilotState] = useState<boolean | null>(null);
+  const [scanOpen, setScanOpen] = useState(false);
+  const [scanDays, setScanDays] = useState<7 | 30>(30);
+  const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState("");
+  const [scanCandidates, setScanCandidates] = useState<WaitlistCandidate[]>([]);
+  const [scanMeta, setScanMeta] = useState<ScanMeta | null>(null);
+  const [scanAdded, setScanAdded] = useState<Set<string>>(new Set());
+  const [scanAddingKey, setScanAddingKey] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   // Диалоги + последние сообщения по каждому чату (реальные данные из базы).
@@ -222,6 +347,68 @@ function ChatView() {
       await refresh();
       openChat(data.id);
     }
+  }
+
+  function openScan() {
+    setScanOpen(true);
+    setScanError("");
+    setScanCandidates([]);
+    setScanMeta(null);
+    setScanAdded(new Set());
+  }
+
+  async function runScan() {
+    setScanning(true);
+    setScanError("");
+    setScanCandidates([]);
+    setScanMeta(null);
+    setScanAdded(new Set());
+    try {
+      const result = await scanWaitlist(scanDays);
+      setScanCandidates(result.candidates);
+      setScanMeta({
+        scannedChats: result.scannedChats,
+        candidateChats: result.candidateChats,
+        existingCount: result.existingCount,
+        aiErrors: result.aiErrors,
+      });
+    } catch (e) {
+      setScanError(e instanceof Error ? e.message : "Не удалось просканировать чаты");
+    } finally {
+      setScanning(false);
+    }
+  }
+
+  async function addScanCandidate(candidate: WaitlistCandidate) {
+    const key = scanCandidateKey(candidate);
+    setScanAddingKey(key);
+    setScanError("");
+    try {
+      const note = [
+        "Найдено сканированием чатов.",
+        candidate.product ? `Товар: ${candidate.product}.` : "",
+        candidate.quote ? `Цитата: «${candidate.quote}»` : "",
+      ].filter(Boolean).join(" ");
+      const { error: insertError } = await supabase.from("waitlist").insert({
+        name: candidate.buyerName,
+        contact: candidate.contact || null,
+        product_id: candidate.productId,
+        desired: candidate.desired,
+        note,
+        status: "waiting",
+      });
+      if (insertError) throw new Error(insertError.message);
+      setScanAdded((prev) => new Set(prev).add(key));
+    } catch (e) {
+      setScanError(e instanceof Error ? e.message : "Не удалось добавить в лист ожидания");
+    } finally {
+      setScanAddingKey(null);
+    }
+  }
+
+  function skipScanCandidate(candidate: WaitlistCandidate) {
+    const key = scanCandidateKey(candidate);
+    setScanCandidates((prev) => prev.filter((item) => scanCandidateKey(item) !== key));
   }
 
   // Отправка зависит от выбранного режима:
@@ -385,6 +572,10 @@ function ChatView() {
             className="w-[42px] h-[42px] shrink-0 rounded-full bg-[#242426] flex items-center justify-center text-white disabled:opacity-50">
             {syncing ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
           </button>
+          <button onClick={openScan} title="Сканировать чаты" aria-label="Сканировать чаты"
+            className="w-[42px] h-[42px] shrink-0 rounded-full bg-[#2A1B3D] flex items-center justify-center text-[#A855F7]">
+            <ScanSearch className="w-4 h-4" />
+          </button>
           <div className="relative shrink-0">
             <button onClick={() => setMenuOpen((v) => !v)} title="Ещё" aria-label="Ещё"
               className="w-[42px] h-[42px] rounded-full bg-[#242426] flex items-center justify-center text-white">
@@ -396,6 +587,9 @@ function ChatView() {
                 <div className="absolute right-0 top-full mt-2 z-30 w-56 bg-[#1C1C1E] border border-[#2C2C2E] rounded-2xl py-1.5 shadow-2xl">
                   <button onClick={() => void sync()} className="w-full flex items-center gap-2.5 px-4 py-2.5 text-sm text-white hover:bg-[#2C2C2E]">
                     <RefreshCw className="w-4 h-4 text-[#8E8E93]" />Загрузить из Авито
+                  </button>
+                  <button onClick={() => { setMenuOpen(false); openScan(); }} className="w-full flex items-center gap-2.5 px-4 py-2.5 text-sm text-white hover:bg-[#2C2C2E]">
+                    <ScanSearch className="w-4 h-4 text-[#8E8E93]" />Сканировать чаты
                   </button>
                   <button onClick={() => void newChat()} className="w-full flex items-center gap-2.5 px-4 py-2.5 text-sm text-white hover:bg-[#2C2C2E]">
                     <Plus className="w-4 h-4 text-[#8E8E93]" />Новый диалог
@@ -487,6 +681,21 @@ function ChatView() {
             </div>
           )}
         </div>
+        <ScanWaitlistSheet
+          open={scanOpen}
+          days={scanDays}
+          onDays={setScanDays}
+          scanning={scanning}
+          error={scanError}
+          candidates={scanCandidates}
+          meta={scanMeta}
+          added={scanAdded}
+          addingKey={scanAddingKey}
+          onScan={() => void runScan()}
+          onAdd={(candidate) => void addScanCandidate(candidate)}
+          onSkip={skipScanCandidate}
+          onClose={() => setScanOpen(false)}
+        />
       </div>
     );
   }

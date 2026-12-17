@@ -114,19 +114,66 @@ function Logo({ className = "w-9 h-9" }: { className?: string }) {
   );
 }
 
+const HOME_CACHE_KEY = "avito-home-items";
+const HOME_CACHE_TTL_MS = 10 * 60_000;
+
+type HomeCache = { items: Array<Record<string, unknown>>; updatedAt: string; savedAt: number };
+
+function readHomeCache(): HomeCache | null {
+  try {
+    const raw = localStorage.getItem(HOME_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<HomeCache>;
+    if (!Array.isArray(parsed.items)) return null;
+    return {
+      items: parsed.items,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
+      savedAt: Number(parsed.savedAt) || 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeHomeCache(items: Array<Record<string, unknown>>, updatedAt: string) {
+  try {
+    localStorage.setItem(HOME_CACHE_KEY, JSON.stringify({ items, updatedAt, savedAt: Date.now() }));
+  } catch {
+    // Приватный режим или переполнение — кэш не критичен.
+  }
+}
+
 function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: (id: string) => void }) {
-  const [items, setItems] = useState<Array<Record<string, unknown>>>([]);
+  const [cache] = useState<HomeCache | null>(() => readHomeCache());
+  const [items, setItems] = useState<Array<Record<string, unknown>>>(cache?.items ?? []);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [updatedAt, setUpdatedAt] = useState<string>("");
+  const [updatedAt, setUpdatedAt] = useState<string>(cache?.updatedAt ?? "");
   const [orders, setOrders] = useState(0);
   const [unread, setUnread] = useState(0);
 
-  async function refresh() {
+  const refreshCounts = useCallback(async () => {
+    try {
+      const { supabase } = await import("@/lib/db");
+      const [{ count: ordersCount }, { count: unreadCount }] = await Promise.all([
+        supabase.from("orders").select("*", { count: "exact", head: true }).eq("status", "new"),
+        supabase.from("chats").select("*", { count: "exact", head: true })
+          .eq("needs_attention", true)
+          .neq("status", "closed")
+          .not("avito_chat_id", "is", null),
+      ]);
+      setOrders(ordersCount ?? 0);
+      setUnread(unreadCount ?? 0);
+    } catch (e) {
+      const err = e as { message?: string; hint?: string };
+      setError(`${err?.message || "Не удалось обновить счётчики"}${err?.hint ? ` ${err.hint}` : ""}`);
+    }
+  }, []);
+
+  const refresh = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const { supabase } = await import("@/lib/db");
       const { avitoApi } = await import("@/lib/api");
       // itemsWithStats: объявления + просмотры/контакты за 30 дней одним запросом.
       // Старая версия функции на сервере (без itemsWithStats) — откат на items.
@@ -151,14 +198,16 @@ function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: 
           : Array.isArray(raw?.resources)
             ? raw.resources
             : [];
+      const stamp = new Date().toLocaleString("ru-RU", {
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
       setItems(data);
-      setUpdatedAt(new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }));
-      const [{ count: ordersCount }, { count: unreadCount }] = await Promise.all([
-        supabase.from("orders").select("*", { count: "exact", head: true }).eq("status", "new"),
-        supabase.from("chats").select("*", { count: "exact", head: true }).eq("needs_attention", true),
-      ]);
-      setOrders(ordersCount ?? 0);
-      setUnread(unreadCount ?? 0);
+      setUpdatedAt(stamp);
+      writeHomeCache(data, stamp);
+      await refreshCounts();
     } catch (e) {
       // Ошибку показываем честно: сразу видно, что чинить (раньше — молчаливые прочерки).
       const err = e as { message?: string; hint?: string };
@@ -166,7 +215,19 @@ function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: 
     } finally {
       setLoading(false);
     }
-  }
+  }, [refreshCounts]);
+
+  // Главная не должна показывать нули после возврата в приложение: сначала
+  // берём объявления из кэша, затем обновляем счётчики; объявления — только
+  // если кэша нет или он старше 10 минут.
+  useEffect(() => {
+    const stale = !cache || Date.now() - cache.savedAt > HOME_CACHE_TTL_MS;
+    if (stale) void refresh();
+    else void refreshCounts();
+    const onSync = () => { void refreshCounts(); };
+    window.addEventListener(AVITO_SYNC_EVENT, onSync);
+    return () => window.removeEventListener(AVITO_SYNC_EVENT, onSync);
+  }, [cache, refresh, refreshCounts]);
 
   const totalViews = items.reduce((sum, item) => sum + Number(item.views ?? 0), 0);
   const totalContacts = items.reduce((sum, item) => sum + Number(item.contacts ?? 0), 0);

@@ -333,27 +333,29 @@ function App() {
     };
   }, []);
 
-  // Автосинк Авито: 45 с при visible, пауза при скрытой вкладке, backoff при
-  // ошибках. Параллельные вызовы схлопывает syncAvito() в api.ts.
+  // Автосинк Авито: 45 с, только когда приложение активно. На Android
+  // document.visibilityState в WebView может не меняться, поэтому
+  // дополнительно слушаем Capacitor appStateChange. При возврате в
+  // приложение синк запускается сразу, а ручной синк сбрасывает backoff.
   useEffect(() => {
     let stopped = false;
     let timer: number | undefined;
     let inFlight = false;
     let failures = 0;
-    let nextAttemptAt = 0;
+    let active = true;
+    let appStateAvailable = false;
     const BASE_MS = 45_000;
-    const MAX_MS = 10 * 60_000;
+    const MAX_MS = 3 * 60_000;
 
     function schedule(delay: number) {
       if (stopped) return;
-      nextAttemptAt = Date.now() + delay;
       window.clearTimeout(timer);
       timer = window.setTimeout(() => { void tick(); }, delay);
     }
 
     async function tick() {
       if (stopped) return;
-      if (document.visibilityState !== "visible" || inFlight) {
+      if (!active || inFlight) {
         schedule(BASE_MS);
         return;
       }
@@ -370,30 +372,63 @@ function App() {
       }
     }
 
-    function onVisibilityChange() {
-      if (document.visibilityState !== "visible") return;
-      schedule(Math.max(0, nextAttemptAt - Date.now()));
+    function setActive(next: boolean) {
+      active = next;
+      if (next) schedule(0);
+      else window.clearTimeout(timer);
     }
 
-    schedule(0);
+    function onVisibilityChange() {
+      if (!appStateAvailable) setActive(document.visibilityState === "visible");
+    }
+
+    function onSync() {
+      failures = 0;
+      if (active) schedule(BASE_MS);
+    }
+
+    let removeAppState: (() => void) | undefined;
+    void (async () => {
+      try {
+        const state = await CapacitorApp.getState();
+        setActive(state.isActive);
+        const handle = await CapacitorApp.addListener("appStateChange", ({ isActive }) => {
+          setActive(isActive);
+        });
+        appStateAvailable = true;
+        if (stopped) {
+          void handle.remove();
+          return;
+        }
+        removeAppState = () => { void handle.remove(); };
+      } catch {
+        // В браузере плагина нет — остаётся visibilitychange.
+      }
+    })();
+
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener(AVITO_SYNC_EVENT, onSync);
+    schedule(0);
     return () => {
       stopped = true;
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener(AVITO_SYNC_EVENT, onSync);
+      removeAppState?.();
     };
   }, []);
 
-  // Бейдж на «Чатах»: реальное число диалогов, требующих ответа
-  // (needs_attention = true). Счётчик обновляется сам при любом
-  // изменении таблицы chats (Realtime).
+  // Бейдж на «Чатах»: только реальные диалоги Авито, которые ждут ответа.
+  // Служебный чат ИИ и закрытые диалоги не считаем.
   useEffect(() => {
     let alive = true;
     async function refresh() {
       const { count } = await supabase
         .from("chats")
         .select("id", { count: "exact", head: true })
-        .eq("needs_attention", true);
+        .eq("needs_attention", true)
+        .neq("status", "closed")
+        .not("avito_chat_id", "is", null);
       if (alive) setUnread(count ?? 0);
     }
     void refresh();

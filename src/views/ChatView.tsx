@@ -34,6 +34,19 @@ function formatTime(iso: string | undefined): string {
   return date.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" });
 }
 
+/** Время сообщения в диалоге: сегодня — 00:52, вчера — «Вчера 00:52», старше — 17.12 00:52. */
+function formatMessageTime(iso: string | undefined): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const time = date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) return time;
+  const yesterday = new Date(now.getTime() - 86400000);
+  if (date.toDateString() === yesterday.toDateString()) return `Вчера ${time}`;
+  return `${date.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" })} ${time}`;
+}
+
 function ChatThumb({ chat }: { chat: Chat }) {
   const [itemFailed, setItemFailed] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
@@ -506,6 +519,9 @@ function ChatView() {
           <div key={message.id} className={`flex ${message.role === "buyer" ? "justify-start" : "justify-end"}`}>
             <div className={`max-w-[75%] rounded-2xl px-3.5 py-2.5 text-sm whitespace-pre-wrap break-words ${message.role === "buyer" ? "bg-[#1C1C1E] text-white rounded-bl-sm" : "bg-[#A855F7] text-white rounded-br-sm"}`}>
               {message.text}
+              <span className={`block text-[10px] mt-1 ${message.role === "buyer" ? "text-[#8E8E93]" : "text-white/70 text-right"}`}>
+                {formatMessageTime(message.created_at)}
+              </span>
               {/* Статус доставки (пункт 6.1): черновик/сбой видны только для
                   исходящих в чатах, привязанных к Авито. */}
               {message.role !== "buyer" && current?.avito_chat_id && message.status === "draft" && (

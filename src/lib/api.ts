@@ -126,11 +126,14 @@ export function avitoApi<T = unknown>(action: string, payload: Record<string, un
  * status 'sent') с дедупликацией и гасит needs_attention. При ошибке
  * текст в поле ввода НЕ теряется — ChatView восстанавливает его.
  */
-export function sendSellerMessage(chatId: string, message: string) {
-  return callFn<{ sent: boolean; local?: boolean; avitoMessageId?: string | null; messageId?: string | null; duplicate?: boolean }>(
+export async function sendSellerMessage(chatId: string, message: string) {
+  const response = await callFn<{ data?: { sent: boolean; local?: boolean; avitoMessageId?: string | null; messageId?: string | null; duplicate?: boolean } }>(
     "avito-api",
     { action: "sendMessage", chatId, text: message },
   );
+  // avito-api отвечает { data: { sent: true, ... } }; без разворота UI
+  // показывал «не ушло», хотя сообщение уже было в Авито.
+  return response.data ?? { sent: false };
 }
 
 /** Автопилот ИИ (пункт 6.3): текущее состояние тумблера (settings.autopilot_enabled). */

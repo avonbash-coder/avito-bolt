@@ -154,17 +154,24 @@ function ScanWaitlistSheet({
           const key = scanCandidateKey(candidate);
           const isAdded = added.has(key);
           return (
-            <div key={key} className="rounded-2xl bg-[#2C2C2E] p-3 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <p className="font-semibold text-white text-sm">{candidate.buyerName}</p>
-                <span className="text-[10px] text-[#8E8E93]">{Math.round(candidate.confidence * 100)}%</span>
+            <div key={key} className="rounded-2xl bg-[#2C2C2E] p-3 space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="font-semibold text-white text-sm truncate">{candidate.buyerName}</p>
+                  <p className="text-xs text-[#8E8E93] truncate">{candidate.product || "Товар не определён"}</p>
+                </div>
+                <span className="text-[10px] text-[#8E8E93] shrink-0">уверенность {Math.round(candidate.confidence * 100)}%</span>
               </div>
-              <p className="text-xs text-[#8E8E93]">
-                {candidate.product || "Товар не определён"}
-                {candidate.desired ? ` · ${candidate.desired}` : ""}
-              </p>
-              {candidate.quote && <p className="text-xs text-white/80">«{candidate.quote}»</p>}
-              <div className="flex items-center gap-2">
+              {candidate.desired && (
+                <p className="text-xs text-[#8E8E93]"><span className="text-white">Нужно:</span> {candidate.desired}</p>
+              )}
+              {candidate.quote && (
+                <div className="rounded-xl bg-[#1C1C1E] p-2.5">
+                  <p className="text-[10px] uppercase tracking-wide text-[#8E8E93]">Фраза покупателя</p>
+                  <p className="text-xs text-white/90 mt-1 whitespace-pre-wrap">«{candidate.quote}»</p>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
                 {candidate.alreadyExists ? (
                   <span className="px-4 py-2 rounded-full text-sm bg-[#0F2B1D] text-[#00D26A]">Уже в листе</span>
                 ) : isAdded ? (
@@ -178,6 +185,12 @@ function ScanWaitlistSheet({
                 )}
                 {!candidate.alreadyExists && !isAdded && (
                   <Button variant="secondary" onClick={() => onSkip(candidate)}>Пропустить</Button>
+                )}
+                {candidate.contact && (
+                  <a href={candidate.contact} target="_blank" rel="noreferrer"
+                    className="text-xs text-[#A855F7] underline px-1 py-2">
+                    Открыть мессенджер Авито
+                  </a>
                 )}
               </div>
             </div>
@@ -218,6 +231,7 @@ function ChatView() {
   const [scanMeta, setScanMeta] = useState<ScanMeta | null>(null);
   const [scanAdded, setScanAdded] = useState<Set<string>>(new Set());
   const [scanAddingKey, setScanAddingKey] = useState<string | null>(null);
+  const [hideDrafts, setHideDrafts] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   // Диалоги + последние сообщения по каждому чату (реальные данные из базы).
@@ -313,7 +327,7 @@ function ChatView() {
     return () => { supabase.removeChannel(channel); };
   }, [activeId]);
 
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
+  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, hideDrafts]);
 
   function openChat(id: string) {
     setActiveId(id);
@@ -324,6 +338,7 @@ function ChatView() {
     setMenuOpen(false);
     setTeachDone("");
     setEscalatedNow(false);
+    setHideDrafts(false);
   }
 
   const backToList = useCallback(() => {
@@ -373,7 +388,10 @@ function ChatView() {
         aiErrors: result.aiErrors,
       });
     } catch (e) {
-      setScanError(e instanceof Error ? e.message : "Не удалось просканировать чаты");
+      const message = e instanceof Error ? e.message : "Не удалось просканировать чаты";
+      setScanError(message.includes("504")
+        ? "Сканирование заняло слишком много времени. Попробуйте 7 дней или повторите позже."
+        : message);
     } finally {
       setScanning(false);
     }
@@ -386,9 +404,9 @@ function ChatView() {
     try {
       const note = [
         "Найдено сканированием чатов.",
-        candidate.product ? `Товар: ${candidate.product}.` : "",
-        candidate.quote ? `Цитата: «${candidate.quote}»` : "",
-      ].filter(Boolean).join(" ");
+        candidate.product ? `Товар: ${candidate.product}` : "",
+        candidate.quote ? `Фраза покупателя: «${candidate.quote}»` : "",
+      ].filter(Boolean).join("\n");
       const { error: insertError } = await supabase.from("waitlist").insert({
         name: candidate.buyerName,
         contact: candidate.contact || null,
@@ -529,6 +547,8 @@ function ChatView() {
   }
 
   const current = chats.find((chat) => chat.id === activeId) ?? null;
+  const draftCount = messages.filter((message) => message.status === "draft").length;
+  const visibleMessages = hideDrafts ? messages.filter((message) => message.status !== "draft") : messages;
 
   // Диалоги: без внутреннего чата ИИ, фильтр и поиск по имени/товару/сообщению.
   const visibleChats = useMemo(() => {
@@ -724,7 +744,15 @@ function ChatView() {
       </div>
 
       <div className="flex-1 overflow-y-auto px-1 py-3 space-y-2">
-        {messages.map((message) => (
+        {draftCount > 0 && (
+          <div className="flex items-center justify-between gap-2 px-1 pb-1 text-[11px] text-[#8E8E93]">
+            <span>Черновики ИИ: {draftCount}. Покупателю не отправлены.</span>
+            <button onClick={() => setHideDrafts((value) => !value)} className="text-[#A855F7] shrink-0">
+              {hideDrafts ? "Показать" : "Скрыть"}
+            </button>
+          </div>
+        )}
+        {visibleMessages.map((message) => (
           <div key={message.id} className={`flex ${message.role === "buyer" ? "justify-start" : "justify-end"}`}>
             <div className={`max-w-[75%] rounded-2xl px-3.5 py-2.5 text-sm whitespace-pre-wrap break-words ${message.role === "buyer" ? "bg-[#1C1C1E] text-white rounded-bl-sm" : "bg-[#A855F7] text-white rounded-br-sm"}`}>
               {message.text}

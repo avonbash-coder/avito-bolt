@@ -19,16 +19,16 @@ import { llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
  */
 
 const HUB_CHAT_NAME = "Z.ai ассистент";
-const MAX_CHATS = 30;
-const MAX_CANDIDATES = 12;
-const MESSAGES_PER_CHAT = 20;
+const MAX_CHATS = 20;
+const MAX_CANDIDATES = 8;
+const MESSAGES_PER_CHAT = 12;
 const BATCH_SIZE = 4;
+const AVITO_MESSENGER_URL = "https://www.avito.ru/profile/messenger";
 
 const KEYWORDS = [
   "размер", "цвет", "расцвет", "нет в наличии", "в наличии", "наличие",
   "когда будет", "когда появится", "сообщите", "привезите", "привез",
   "жду", "ждём", "ждем", "осталось", "будет ли", "нужен", "нужны",
-  "подскажите", "кг", "см",
 ];
 
 type ChatRow = {
@@ -76,10 +76,10 @@ function normalize(value: string): string {
   return (value ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
 
-function chatLink(avitoChatId: string | null): string {
-  return avitoChatId
-    ? `https://www.avito.ru/profile/messenger/chats/${encodeURIComponent(avitoChatId)}`
-    : "";
+function chatLink(): string {
+  // У Авито нет рабочей web-ссылки на конкретный диалог: /profile/messenger/chats/{id}
+  // отдаёт 404. Открываем мессенджер, где продавец находит чат по имени.
+  return AVITO_MESSENGER_URL;
 }
 
 function formatTranscript(chat: ChatRow, messages: MessageRow[]): string {
@@ -131,10 +131,11 @@ function buildPrompt(batch: PreparedChat[]): { system: string; user: string } {
     system: [
       "Ты анализируешь переписку продавца на Авито и ищешь заявки в лист ожидания.",
       "Заявка — покупатель явно просит размер/цвет/количество, которого нет, просит сообщить, когда товар появится, или просит привезти/найти нужный вариант.",
+      "Если покупатель просто называет размер или цвет для покупки и товар есть — это НЕ заявка.",
       "Не считай заявкой обычный вопрос о наличии, если товар есть; заказ; доставку; отзыв; благодарность.",
       "Верни СТРОГО JSON-массив без markdown и пояснений. Каждый объект:",
       '{"chatId":"...", "buyerName":"...", "product":"...", "desired":"...", "quote":"...", "confidence":0.0}',
-      "desired — размер/цвет/количество словами покупателя. quote — короткая цитата покупателя. confidence — от 0 до 1.",
+      "desired — размер/цвет/количество словами покупателя. quote — ТОЧНАЯ короткая фраза покупателя, по которой ты понял, что это заявка. confidence — от 0 до 1.",
       "Если заявок нет — верни [].",
     ].join(" "),
     user: batch.map(({ chat, messages }) => formatTranscript(chat, messages)).join("\n\n"),
@@ -208,59 +209,81 @@ Deno.serve(async (req: Request) => {
 
     const allowed = new Map(prepared.map(({ chat }) => [chat.id, chat]));
     const found = new Map<string, Candidate>();
-    let aiErrors = 0;
-    let lastAiError: unknown = null;
-    const batches = Math.ceil(prepared.length / BATCH_SIZE);
-
+    const batchList: PreparedChat[][] = [];
     for (let offset = 0; offset < prepared.length; offset += BATCH_SIZE) {
-      const batch = prepared.slice(offset, offset + BATCH_SIZE);
-      const prompt = buildPrompt(batch);
+      batchList.push(prepared.slice(offset, offset + BATCH_SIZE));
+    }
+
+    // Два батча идут параллельно: Edge Function должна уложиться в таймаут,
+    // иначе APK получает 504.
+    const aiResults = await mapLimit(batchList, 2, async (batch) => {
       try {
-        const result = await callLlmChain(supabase, {
+        const prompt = buildPrompt(batch);
+        const call = callLlmChain(supabase, {
           fallbackBaseUrl,
           fallbackModel,
+          timeoutMs: 15_000,
+          attempts: 1,
           payload: {
-            temperature: 0.2,
-            max_tokens: 1200,
+            temperature: 0.1,
+            max_tokens: 900,
             messages: [
               { role: "system", content: prompt.system },
               { role: "user", content: prompt.user },
             ],
           },
         });
-        for (const raw of parseAiJson(result.content)) {
-          if (!raw || typeof raw !== "object") continue;
-          const item = raw as Record<string, unknown>;
-          const chatId = String(item.chatId ?? "").trim();
-          const chat = allowed.get(chatId);
-          if (!chat) continue;
-          const desired = String(item.desired ?? "").trim().slice(0, 200);
-          const quote = String(item.quote ?? "").trim().slice(0, 500);
-          const confidenceRaw = Number(item.confidence);
-          const confidence = Number.isFinite(confidenceRaw) ? Math.max(0, Math.min(1, confidenceRaw)) : 0.5;
-          if (confidence < 0.4) continue;
-          const key = `${chatId}:${normalize(desired)}`;
-          if (found.has(key)) continue;
-          found.set(key, {
-            chatId,
-            buyerName: chat.buyer_name || String(item.buyerName ?? "").trim() || "Покупатель",
-            product: chat.item_title || String(item.product ?? "").trim() || "",
-            productId: chat.product_id,
-            desired,
-            quote,
-            confidence,
-            avitoChatId: chat.avito_chat_id,
-            contact: chatLink(chat.avito_chat_id),
-            alreadyExists: false,
-          });
-        }
+        // Страховка от 504: даже если провайдер и запасные ключи тормозят,
+        // батч завершится за 25 секунд, а функция отдаст понятную ошибку.
+        void call.catch(() => {});
+        const result = await Promise.race([
+          call,
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("ИИ не ответил вовремя.")), 25_000)),
+        ]);
+        return { items: parseAiJson(result.content), error: null as unknown };
       } catch (error) {
+        return { items: [] as unknown[], error };
+      }
+    });
+
+    let aiErrors = 0;
+    let lastAiError: unknown = null;
+    for (const result of aiResults) {
+      if (result.error) {
         aiErrors += 1;
-        lastAiError = error;
+        lastAiError = result.error;
+        continue;
+      }
+      for (const raw of result.items) {
+        if (!raw || typeof raw !== "object") continue;
+        const item = raw as Record<string, unknown>;
+        const chatId = String(item.chatId ?? "").trim();
+        const chat = allowed.get(chatId);
+        if (!chat) continue;
+        const desired = String(item.desired ?? "").trim().slice(0, 200);
+        const quote = String(item.quote ?? "").trim().slice(0, 500);
+        if (!quote) continue;
+        const confidenceRaw = Number(item.confidence);
+        const confidence = Number.isFinite(confidenceRaw) ? Math.max(0, Math.min(1, confidenceRaw)) : 0.5;
+        if (confidence < 0.4) continue;
+        const key = `${chatId}:${normalize(desired)}`;
+        if (found.has(key)) continue;
+        found.set(key, {
+          chatId,
+          buyerName: chat.buyer_name || String(item.buyerName ?? "").trim() || "Покупатель",
+          product: chat.item_title || String(item.product ?? "").trim() || "",
+          productId: chat.product_id,
+          desired,
+          quote,
+          confidence,
+          avitoChatId: chat.avito_chat_id,
+          contact: chatLink(),
+          alreadyExists: false,
+        });
       }
     }
 
-    if (found.size === 0 && aiErrors === batches) {
+    if (found.size === 0 && aiErrors === batchList.length) {
       throw lastAiError instanceof Error ? lastAiError : new Error("ИИ не смог разобрать чаты.");
     }
 

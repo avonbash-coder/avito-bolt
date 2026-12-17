@@ -87,11 +87,27 @@ export type AvitoSyncResult = {
 
 let syncInFlight: Promise<AvitoSyncResult> | null = null;
 
+/** Событие после успешного автосинка: экраны перечитывают данные без Realtime. */
+export const AVITO_SYNC_EVENT = "avito-sync-complete";
+
+function notifySync(result: AvitoSyncResult) {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent<AvitoSyncResult>(AVITO_SYNC_EVENT, { detail: result }));
+  }
+}
+
 /** Один общий синк на всё приложение: параллельные вызовы ждут тот же запрос. */
 export async function syncAvito(chatId?: string): Promise<AvitoSyncResult> {
-  if (chatId) return callFn<AvitoSyncResult>("avito-sync", { chatId });
+  if (chatId) {
+    const result = await callFn<AvitoSyncResult>("avito-sync", { chatId });
+    notifySync(result);
+    return result;
+  }
   if (syncInFlight) return syncInFlight;
-  const request = callFn<AvitoSyncResult>("avito-sync", {});
+  const request = callFn<AvitoSyncResult>("avito-sync", {}).then((result) => {
+    notifySync(result);
+    return result;
+  });
   syncInFlight = request;
   try {
     return await request;

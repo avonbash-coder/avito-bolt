@@ -5,7 +5,7 @@
  *   getAvitoUserId()  — user id кабинета из /core/v1/accounts/self
  *                       (секрет AVITO_USER_ID — запасной, как в avito-api);
  *   sendAvitoMessage() — POST /messenger/v1/accounts/{user_id}/chats/
- *                       {chat_id}/messages/ — рабочий метод отправки.
+ *                       {chat_id}/messages — рабочий метод отправки.
  *
  * Основной кабинет (AVITO_CLIENT_ID/AVITO_CLIENT_SECRET) — тот же, из
  * которого avito-sync импортирует чаты, поэтому avito_chat_id совместим.
@@ -13,19 +13,22 @@
  * (жизь токена 24 ч — запас час, как в avito-api).
  *
  * Поведение при ошибках (пункт 6.1): HTTP 429 и 5xx — один автоповтор
- * через 2 секунды; затем ошибка с httpStatus — вызывающий код помечает
- * сообщение status='failed' и зажигает needs_attention. Секреты не
- * логируются и не возвращаются.
+ * через 2 секунды; затем ошибка с httpStatus и телом ответа Авито.
+ * Вызывающий код сохраняет send_error (до 500 символов) и черновик/ошибку.
+ * Секреты не логируются и не возвращаются.
  */
 
-export type AvitoSendFailure = Error & { httpStatus?: number; hint?: string; endpoint?: string; providerMessage?: string };
+import { prepareMessageText } from "./message-text.ts";
 
-function fail(message: string, opts: { httpStatus?: number; hint?: string; endpoint?: string; providerMessage?: string } = {}): AvitoSendFailure {
+export type AvitoSendFailure = Error & { httpStatus?: number; hint?: string; endpoint?: string; providerMessage?: string; providerBody?: string };
+
+function fail(message: string, opts: { httpStatus?: number; hint?: string; endpoint?: string; providerMessage?: string; providerBody?: string } = {}): AvitoSendFailure {
   const err = new Error(message) as AvitoSendFailure;
   if (opts.httpStatus) err.httpStatus = opts.httpStatus;
   if (opts.hint) err.hint = opts.hint;
   if (opts.endpoint) err.endpoint = opts.endpoint;
   if (opts.providerMessage) err.providerMessage = opts.providerMessage;
+  if (opts.providerBody) err.providerBody = opts.providerBody;
   return err;
 }
 
@@ -120,15 +123,22 @@ export async function sendAvitoMessage(
   token: string,
   userId: number,
   avitoChatId: string,
-  text: string,
+  rawText: string,
 ): Promise<AvitoSendResult> {
+  let text: string;
+  try {
+    text = prepareMessageText(rawText);
+  } catch (e) {
+    throw fail(e instanceof Error ? e.message : "Некорректный текст сообщения.", { httpStatus: 400 });
+  }
+
   const endpoint =
-    `https://api.avito.ru/messenger/v1/accounts/${userId}/chats/${encodeURIComponent(avitoChatId)}/messages/`;
+    `https://api.avito.ru/messenger/v1/accounts/${userId}/chats/${encodeURIComponent(avitoChatId)}/messages`;
 
   const call = () => fetch(endpoint, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ message: { text } }),
+    body: JSON.stringify({ type: "text", message: { text } }),
   });
 
   let response = await call();
@@ -138,7 +148,7 @@ export async function sendAvitoMessage(
   }
 
   if (!response.ok) {
-    const raw = (await response.text().catch(() => "")).slice(0, 300);
+    const raw = (await response.text().catch(() => "")).slice(0, 500);
     throw fail(`Авито вернуло ${response.status} при отправке сообщения${raw ? `: ${raw}` : ""}.`, {
       httpStatus: response.status,
       hint: response.status === 429
@@ -146,6 +156,7 @@ export async function sendAvitoMessage(
         : "Проверьте, что чат принадлежит кабинету ключей и тариф допускает мессенджер API.",
       endpoint,
       providerMessage: raw,
+      providerBody: raw,
     });
   }
 

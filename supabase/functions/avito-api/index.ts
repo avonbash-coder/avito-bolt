@@ -1,6 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { corsPreflight, resolveCors } from "../_shared/cors.ts";
 import { acquireSetPriceSlot, inQuietHours, quietHoursRetryAfterSec, waitForMessageSlot } from "../_shared/rate-limit.ts";
+import { prepareMessageText } from "../_shared/message-text.ts";
 
 /*
  * avito-api — прямые запросы к API Авито (объявления, чаты, статистика,
@@ -56,14 +57,15 @@ function accessError(req: Request): string | null {
 }
 
 /** Ошибка Avito с HTTP-статусом, подсказкой и эндпоинтом (без секретов). */
-type AvitoFailure = Error & { httpStatus?: number; hint?: string; endpoint?: string; providerMessage?: string };
+type AvitoFailure = Error & { httpStatus?: number; hint?: string; endpoint?: string; providerMessage?: string; providerBody?: string };
 
-function fail(message: string, opts: { httpStatus?: number; hint?: string; endpoint?: string; providerMessage?: string } = {}): AvitoFailure {
+function fail(message: string, opts: { httpStatus?: number; hint?: string; endpoint?: string; providerMessage?: string; providerBody?: string } = {}): AvitoFailure {
   const err = new Error(message) as AvitoFailure;
   if (opts.httpStatus) err.httpStatus = opts.httpStatus;
   if (opts.hint) err.hint = opts.hint;
   if (opts.endpoint) err.endpoint = opts.endpoint;
   if (opts.providerMessage) err.providerMessage = opts.providerMessage;
+  if (opts.providerBody) err.providerBody = opts.providerBody;
   return err;
 }
 
@@ -80,7 +82,7 @@ function hintForStatus(status: number): string {
 /** Разбирает ответ Авито при !ok в понятную ошибку: текст Авито + русская подсказка. */
 async function avitoFailureFrom(response: Response, path: string): Promise<AvitoFailure> {
   const endpoint = `https://api.avito.ru${path}`;
-  const raw = (await response.text().catch(() => "")).slice(0, 400);
+  const raw = (await response.text().catch(() => "")).slice(0, 500);
   let providerMessage = "";
   try {
     const parsed = JSON.parse(raw);
@@ -95,9 +97,9 @@ async function avitoFailureFrom(response: Response, path: string): Promise<Avito
     if (!providerMessage && typeof parsed?.detail === "string") providerMessage = parsed.detail;
     if (!providerMessage && typeof parsed?.error_description === "string") providerMessage = parsed.error_description;
   } catch { providerMessage = raw; }
-  const short = providerMessage ? providerMessage.slice(0, 200) : raw.slice(0, 200);
+  const short = providerMessage ? providerMessage.slice(0, 500) : raw.slice(0, 500);
   const message = short ? `Авито вернуло ${response.status}: ${short}` : `Авито вернуло ${response.status}`;
-  const err = fail(message, { httpStatus: response.status, hint: hintForStatus(response.status), endpoint, providerMessage });
+  const err = fail(message, { httpStatus: response.status, hint: hintForStatus(response.status), endpoint, providerMessage, providerBody: raw });
   return err;
 }
 
@@ -230,11 +232,11 @@ async function resolveUserId(token: string, key: string, fallback: string): Prom
 
 /** POST сообщения в чат Авито (метод /messenger/v1) с одним автоповтором 429/5xx (пункт 6.1). */
 async function postMessage(token: string, userId: number, avitoChatId: string, text: string): Promise<{ avitoMessageId: string | null }> {
-  const path = `/messenger/v1/accounts/${userId}/chats/${encodeURIComponent(avitoChatId)}/messages/`;
+  const path = `/messenger/v1/accounts/${userId}/chats/${encodeURIComponent(avitoChatId)}/messages`;
   const call = () => fetch(`https://api.avito.ru${path}`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ message: { text } }),
+    body: JSON.stringify({ type: "text", message: { text } }),
   });
   let response = await call();
   if (response.status === 429 || response.status >= 500) {
@@ -249,7 +251,10 @@ async function postMessage(token: string, userId: number, avitoChatId: string, t
   return { avitoMessageId: typeof id === "string" ? id : typeof id === "number" ? String(id) : null };
 }
 
-type SupabaseClient = Awaited<ReturnType<typeof createClient>>;
+// Supabase JS без сгенерированных Database-типов выводит payload таблиц как never.
+// Функция сама проверяет поля запросов, поэтому клиент здесь оставлен без generic-типа.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type SupabaseClient = any;
 
 /**
  * sendMessage (пункт 6.1): реальная отправка сообщения продавца в Авито.
@@ -268,9 +273,11 @@ async function dispatchSendMessage(
   fallbackUserId: string,
   cors: Headers,
 ): Promise<Response> {
-  const text = String(body.text ?? "").trim();
-  if (!text) {
-    return jsonResponse({ error: "Пустой текст сообщения.", httpStatus: 400 }, 400, cors);
+  let text: string;
+  try {
+    text = prepareMessageText(body.text);
+  } catch (e) {
+    return jsonResponse({ error: e instanceof Error ? e.message : "Некорректный текст сообщения.", httpStatus: 400 }, 400, cors);
   }
 
   // chatId может быть uuid локального чата или avito_chat_id (старый вызов).
@@ -341,7 +348,36 @@ async function dispatchSendMessage(
   // Отправка в Авито (кабинет выбирается флагом second, по умолчанию основной —
   // оттуда avito-sync импортирует чаты, avito_chat_id совместим).
   const userId = await resolveUserId(ctx.token, ctx.key, fallbackUserId);
-  const { avitoMessageId } = await postMessage(ctx.token, userId, avitoChatId, text);
+  let avitoMessageId: string | null = null;
+  try {
+    ({ avitoMessageId } = await postMessage(ctx.token, userId, avitoChatId, text));
+  } catch (e) {
+    const err = e as AvitoFailure;
+    if (err?.httpStatus !== 401) {
+      const errorText = (err?.providerBody || err?.providerMessage || (e instanceof Error ? e.message : "Ошибка отправки")).slice(0, 500);
+      if (!localChatId) {
+        const { data: chatRow } = await supabase
+          .from("chats").select("id").eq("avito_chat_id", avitoChatId).maybeSingle();
+        localChatId = chatRow?.id ?? null;
+      }
+      if (localChatId) {
+        try {
+          const { error: saveErr } = await supabase.from("messages").insert({
+            chat_id: localChatId,
+            role: "seller",
+            text,
+            status: "failed",
+            send_error: errorText,
+          });
+          if (saveErr) console.error("[avito-api] send_error save failed", { message: saveErr.message });
+          await supabase.from("chats").update({ needs_attention: true, updated_at: new Date().toISOString() }).eq("id", localChatId);
+        } catch (saveError) {
+          console.error("[avito-api] send_error save exception", { message: saveError instanceof Error ? saveError.message : String(saveError) });
+        }
+      }
+    }
+    throw e;
+  }
 
   // Запись в messages с дедупликацией по avito_message_id (пункт 6.4).
   let messageId: string | null = null;
@@ -473,15 +509,26 @@ async function dispatch(ctx: { token: string; key: string }, body: Body, fallbac
 
 function errorResponse(e: unknown, cors: Headers = {}): Response {
   const err = e as AvitoFailure & { rateLimited?: boolean; retryAfterSec?: number };
-  const payload: Record<string, unknown> = { error: err instanceof Error ? err.message : String(e) };
+  const message = err instanceof Error ? err.message : String(e);
+  console.error("[avito-api] Avito request failed", {
+    httpStatus: err?.httpStatus ?? null,
+    endpoint: err?.endpoint ?? null,
+    error: message.slice(0, 500),
+    providerBody: err?.providerBody?.slice(0, 500) ?? null,
+  });
+  const payload: Record<string, unknown> = { error: message };
   if (err?.httpStatus) payload.httpStatus = err.httpStatus;
   if (err?.hint) payload.hint = err.hint;
   if (err?.endpoint) payload.endpoint = err.endpoint;
   if (err?.providerMessage) payload.providerMessage = err.providerMessage;
   if (err?.rateLimited) payload.rateLimited = true;
   if (err?.retryAfterSec) payload.retry_after_s = err.retryAfterSec;
-  // HTTP-код ответа честен: 429 (лимит/тихие часы/перегрузка Авито) или 502 (сбой Авито).
-  const status = err?.httpStatus === 429 ? 429 : 502;
+  // Сохраняем 400/401/403/404 Авито, 429 — лимит, 5xx/сеть — 502. Всегда JSON + CORS.
+  const status = err?.httpStatus === 429
+    ? 429
+    : err?.httpStatus && err.httpStatus >= 400 && err.httpStatus < 500
+      ? err.httpStatus
+      : 502;
   return jsonResponse(payload, status, cors);
 }
 

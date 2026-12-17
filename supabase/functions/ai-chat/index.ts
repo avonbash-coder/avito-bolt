@@ -239,8 +239,8 @@ Deno.serve(async (req: Request) => {
 
     const llmMessages: Msg[] = [
       { role: "system", content: system },
-      ...(history ?? []).slice(-20).map((m: { role: string; text: string }) => ({
-        role: m.role === "seller" ? "assistant" : m.role === "assistant" ? "assistant" : "user",
+      ...(history ?? []).slice(-20).map((m: { role: string; text: string }): Msg => ({
+        role: m.role === "seller" || m.role === "assistant" ? "assistant" : "user",
         content: m.text,
       })),
     ];
@@ -297,6 +297,7 @@ Deno.serve(async (req: Request) => {
       status: string;
       confidence: number | null;
       avitoMessageId?: string | null;
+      sendError?: string | null;
     }): Promise<string | null> {
       const { data: saved, error: saveErr } = await supabase
         .from("messages").insert({
@@ -306,6 +307,7 @@ Deno.serve(async (req: Request) => {
           status: fields.status,
           confidence: fields.confidence,
           ...(fields.avitoMessageId ? { avito_message_id: fields.avitoMessageId } : {}),
+          ...(fields.sendError ? { send_error: fields.sendError.slice(0, 500) } : {}),
         }).select("id").maybeSingle();
       if (saveErr) {
         // 23505 — дедупликация по avito_message_id: сообщение уже записано.
@@ -406,9 +408,25 @@ Deno.serve(async (req: Request) => {
               if (verdict === "numbers") needsAttention = true;
               else needsAttention = triggerEsc ? true : false;
             } catch (e) {
-              sendStatus = "failed";
-              messageId = await insertAssistantRow({ status: "failed", confidence });
-              sendError = `Ответ ИИ не ушёл в Авито: ${e instanceof Error ? e.message : "ошибка отправки"}. Сохранён черновиком — отправьте вручную.`;
+              const err = e as { httpStatus?: number; providerBody?: string; providerMessage?: string };
+              const avitoStatus = err?.httpStatus;
+              const errorText = (err?.providerBody || err?.providerMessage || (e instanceof Error ? e.message : "ошибка отправки")).slice(0, 500);
+              const isBadRequest = avitoStatus === 400;
+              sendStatus = isBadRequest ? "draft" : "failed";
+              try {
+                messageId = await insertAssistantRow({ status: sendStatus, confidence, sendError: errorText });
+              } catch (saveError) {
+                console.error("[ai-chat] failed to save send_error", {
+                  message: saveError instanceof Error ? saveError.message : String(saveError),
+                });
+              }
+              sendError = isBadRequest
+                ? `Авито вернуло 400: ${errorText}. Ответ сохранён черновиком — проверьте текст и отправьте вручную.`
+                : `Ответ ИИ не ушёл в Авито: ${e instanceof Error ? e.message : "ошибка отправки"}. Сохранён черновиком — отправьте вручную.`;
+              console.error("[ai-chat] Avito send failed", {
+                httpStatus: avitoStatus ?? null,
+                error: errorText,
+              });
               needsAttention = true;
               escalated = true;
             }

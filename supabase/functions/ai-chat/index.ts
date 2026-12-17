@@ -350,6 +350,7 @@ Deno.serve(async (req: Request) => {
     let avitoMessageId: string | null = null;
     let responseStatus = 200;
     let sendError: string | null = null;
+    let rateRetryAfterSec: number | null = null;
     let needsAttention: boolean | null = null;
 
     if (!hub) {
@@ -406,14 +407,15 @@ Deno.serve(async (req: Request) => {
           needsAttention = true;
           escalated = true;
         } else {
-          // Лимит 5/мин + интервал 8–25 с (джиттер). Ждём до 15 с (вместе с
-          // генерацией ответа экономим лимит времени функции), иначе черновик.
-          const slot = await waitForMessageSlot(supabase, 15_000);
+          // Лимит ИИ: 5/мин + интервал 8–25 с (джиттер). Ждём до 15 с
+          // (вместе с генерацией ответа экономим лимит времени функции), иначе черновик.
+          const slot = await waitForMessageSlot(supabase, 15_000, "ai");
           if (!slot.ok) {
             sendStatus = "rate_limited";
+            rateRetryAfterSec = slot.decision.retryAfterSec ?? Math.ceil((slot.decision.waitMs ?? 60_000) / 1000);
             sendError = slot.decision.reason === "rate_limit"
-              ? "Лимит отправки сообщений (5 в минуту) исчерпан: ответ ИИ сохранён черновиком — отправьте его вручную через минуту."
-              : "Пауза между сообщениями (8–25 с) ещё не прошла: ответ ИИ сохранён черновиком — отправьте его вручную.";
+              ? "Лимит ответов ИИ (5 в минуту) исчерпан: ответ сохранён черновиком — отправьте его вручную через минуту."
+              : "Пауза между ответами ИИ (8–25 с) ещё не прошла: ответ сохранён черновиком — отправьте его вручную.";
             messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
             responseStatus = 429;
             needsAttention = true;
@@ -498,6 +500,7 @@ Deno.serve(async (req: Request) => {
         escalated,
         sendStatus,
         ...(sendStatus === "quiet_hours" ? { retry_after_s: quietHoursRetryAfterSec() } : {}),
+        ...(sendStatus === "rate_limited" && rateRetryAfterSec ? { retry_after_s: rateRetryAfterSec } : {}),
         sent,
         avitoMessageId,
         ...(sendError ? { sendError } : {}),
@@ -519,7 +522,7 @@ Deno.serve(async (req: Request) => {
       escalated: false,
       sendStatus: "skipped" as SendStatus,
       sent: false,
-    });
+    }, 200, corsHeaders);
   } catch (err) {
     const { status, body: payload } = llmErrorPayload(err);
     return jsonResponse(payload, status, corsHeaders);

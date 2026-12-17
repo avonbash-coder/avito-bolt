@@ -67,7 +67,7 @@ export type ChatReplyResult = {
    *  выключен; blocked — стоп-слово/контакты/ссылки (6.2); quiet_hours /
    *  rate_limited — лимиты этапа 1; failed — сбой Авито; skipped — режим «ИИ». */
   sendStatus?: "sent" | "local" | "draft" | "blocked" | "quiet_hours" | "rate_limited" | "failed" | "skipped";
-  /** Только при sendStatus "quiet_hours": секунд до окончания тихих часов (6.3). */
+  /** При sendStatus "quiet_hours" или "rate_limited": секунд до следующей попытки. */
   retry_after_s?: number;
   sent?: boolean;
   avitoMessageId?: string | null;
@@ -105,7 +105,7 @@ export function avitoApi<T = unknown>(action: string, payload: Record<string, un
 /**
  * Ручной ответ продавца покупателю (пункт 6.1): реальная отправка в Авито
  * через Edge-функцию avito-api (action sendMessage). Сервер сам: проверяет
- * тихие часы и лимиты (5/мин, интервал 8–25 с), отправляет сообщение методом
+ * лимит ручной отправки (20/мин, интервал 2–3 с), отправляет сообщение методом
  * /messenger/v1, записывает строку messages (role 'seller', avito_message_id,
  * status 'sent') с дедупликацией и гасит needs_attention. При ошибке
  * текст в поле ввода НЕ теряется — ChatView восстанавливает его.

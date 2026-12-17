@@ -76,7 +76,29 @@ export type ChatReplyResult = {
 
 export function askAnalytics(question: string) { return callFn<{ answer: string }>("ai-analytics", { question, mode: "analytics" }); }
 export function generateListing(productId: string, variantIds?: string[]) { return callFn<{ title: string; body: string }>("generate-listing", { productId, variantIds }); }
-export function syncAvito(chatId?: string) { return callFn<{ importedChats: number; importedMessages: number }>("avito-sync", { chatId }); }
+/** Результат avito-sync. ai* — best-effort ответы автопилота на новые входящие. */
+export type AvitoSyncResult = {
+  importedChats: number;
+  importedMessages: number;
+  skippedServiceChats?: number;
+  aiReplies?: number;
+  aiErrors?: number;
+};
+
+let syncInFlight: Promise<AvitoSyncResult> | null = null;
+
+/** Один общий синк на всё приложение: параллельные вызовы ждут тот же запрос. */
+export async function syncAvito(chatId?: string): Promise<AvitoSyncResult> {
+  if (chatId) return callFn<AvitoSyncResult>("avito-sync", { chatId });
+  if (syncInFlight) return syncInFlight;
+  const request = callFn<AvitoSyncResult>("avito-sync", {});
+  syncInFlight = request;
+  try {
+    return await request;
+  } finally {
+    if (syncInFlight === request) syncInFlight = null;
+  }
+}
 export function runAiTool(task: string, params: Record<string, unknown>) { return callFn<{ result: string; model?: string; endpoint?: string }>("ai-tools", { task, params }); }
 export function avitoApi<T = unknown>(action: string, payload: Record<string, unknown> = {}) { return callFn<{ data?: T; orders?: T }>("avito-api", { action, ...payload }); }
 
@@ -158,4 +180,13 @@ export function aiKeysCheck(id: string) {
 }
 
 export async function loadMessages(chatId: string): Promise<Message[]> { const { data, error } = await supabase.from("messages").select("*").eq("chat_id", chatId).order("created_at", { ascending: true }).limit(200); if (error) throw error; return data ?? []; }
-export async function loadChats(): Promise<Chat[]> { const { data, error } = await supabase.from("chats").select("*").order("updated_at", { ascending: false }).limit(100); if (error) throw error; return data ?? []; }
+export async function loadChats(): Promise<Chat[]> {
+  const { data, error } = await supabase
+    .from("chats")
+    .select("*")
+    .order("last_message_at", { ascending: false, nullsFirst: false })
+    .order("updated_at", { ascending: false })
+    .limit(100);
+  if (error) throw error;
+  return data ?? [];
+}

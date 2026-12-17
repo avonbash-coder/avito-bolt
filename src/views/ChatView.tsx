@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronLeft, Loader2, MoreVertical, Plus, RefreshCw, Search, Send, Sparkles, StickyNote, Trash2 } from "lucide-react";
+import { AlertTriangle, Check, CheckCheck, ChevronLeft, Loader2, MoreVertical, Package, Plus, RefreshCw, Search, Send, Sparkles, StickyNote, Trash2 } from "lucide-react";
 import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate } from "@/lib/db";
 import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito } from "@/lib/api";
 import { playEscalationSound, playNotificationSound } from "@/lib/sound";
@@ -7,10 +7,9 @@ import { Button } from "@/components/ui";
 
 const ESCALATION_WORDS = ["брак", "жалоб", "возврат", "скидк", "дешевле", "торг"];
 
-// Системные чаты Авито не показываем: это внутренние чаты приложения,
-// а не диалоги с покупателями. Сюда же — чат вкладки «ИИ» (Z.ai ассистент):
-// это разговор продавца с ассистентом, а не диалог с покупателем.
-const SYSTEM_CHAT_NAMES = ["авито", "поддержка авито", HUB_CHAT_NAME.toLowerCase()];
+// Внутренний чат вкладки «ИИ» (Z.ai ассистент) — не диалог с покупателем.
+// Служебные чаты Авито отсекаются на импорте по API-типам, не по имени.
+const SYSTEM_CHAT_NAMES = [HUB_CHAT_NAME.toLowerCase()];
 
 type LastInfo = { text: string; role: string; at: string };
 
@@ -28,6 +27,30 @@ function formatTime(iso: string | undefined): string {
   const yesterday = new Date(now.getTime() - 86400000);
   if (date.toDateString() === yesterday.toDateString()) return "Вчера";
   return date.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" });
+}
+
+function ChatThumb({ chat }: { chat: Chat }) {
+  const [itemFailed, setItemFailed] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
+  const letter = chat.buyer_name.trim().charAt(0).toUpperCase() || "?";
+  return (
+    <div className="relative w-14 h-14 shrink-0">
+      <div className="w-14 h-14 rounded-[14px] bg-[#2C2C2E] overflow-hidden flex items-center justify-center">
+        {chat.item_image_url && !itemFailed ? (
+          <img src={chat.item_image_url} alt="" className="w-full h-full object-cover" loading="lazy" onError={() => setItemFailed(true)} />
+        ) : (
+          <Package className="w-6 h-6 text-[#8E8E93]" />
+        )}
+      </div>
+      <div className="absolute -bottom-1 -right-1 w-6 h-6 rounded-full border-2 border-black bg-[#3A3A3C] overflow-hidden flex items-center justify-center text-[11px] font-semibold text-white">
+        {chat.buyer_avatar_url && !avatarFailed ? (
+          <img src={chat.buyer_avatar_url} alt="" className="w-full h-full object-cover" loading="lazy" onError={() => setAvatarFailed(true)} />
+        ) : (
+          letter
+        )}
+      </div>
+    </div>
+  );
 }
 
 function ChatView() {
@@ -75,22 +98,21 @@ function ChatView() {
     supabase.from("reply_templates").select("*").order("created_at").then(({ data }) => setTemplates(data ?? []));
   }, [refresh]);
 
-  // Авто-синхронизация с Авито при открытии «Чатов»: тихо в фоне,
-  // не чаще раза в минуту (защита от долбёжки при переключении вкладок).
-  // Новые сообщения подтягиваются сами — без нажатия кнопки ⟳.
+  // Автосинк живёт в App.tsx. Здесь только перечитываем список, когда
+  // avito-sync обновил chats (Realtime), с небольшой задержкой.
   useEffect(() => {
-    const SYNC_THROTTLE_KEY = "avitoLastAutoSyncAt";
-    const last = Number(localStorage.getItem(SYNC_THROTTLE_KEY) ?? "0");
-    if (Date.now() - last < 60_000) return;
-    localStorage.setItem(SYNC_THROTTLE_KEY, String(Date.now()));
-    (async () => {
-      try {
-        await syncAvito();
-        await refresh();
-      } catch (e) {
-        setError(`Автообновление из Авито не получилось: ${e instanceof Error ? e.message : "ошибка"}. Нажмите ⟳, чтобы повторить.`);
-      }
-    })();
+    let timer: number | undefined;
+    const channel = supabase
+      .channel("chats-list")
+      .on("postgres_changes", { event: "*", schema: "public", table: "chats" }, () => {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => { void refresh(); }, 400);
+      })
+      .subscribe();
+    return () => {
+      window.clearTimeout(timer);
+      void supabase.removeChannel(channel);
+    };
   }, [refresh]);
 
   // Тумблер автопилота хранится в настройках (settings.autopilot_enabled),
@@ -278,15 +300,21 @@ function ChatView() {
 
   const current = chats.find((chat) => chat.id === activeId) ?? null;
 
-  // Диалоги: только покупатели (без системных чатов Авито), фильтр и поиск.
+  // Диалоги: без внутреннего чата ИИ, фильтр и поиск по имени/товару/сообщению.
   const visibleChats = useMemo(() => {
     const q = query.trim().toLowerCase();
     return chats.filter((chat) => {
       if (SYSTEM_CHAT_NAMES.includes(chat.buyer_name.trim().toLowerCase())) return false;
-      if (filter === "unread" && !chat.needs_attention) return false;
+      if (filter === "unread" && !chat.needs_attention && (chat.unread_count ?? 0) <= 0) return false;
       if (!q) return true;
       const product = chat.product_id ? products.find((p) => p.id === chat.product_id) : undefined;
-      const hay = [chat.buyer_name, product?.name ?? "", lastByChat[chat.id]?.text ?? ""].join(" ").toLowerCase();
+      const hay = [
+        chat.buyer_name,
+        chat.item_title ?? "",
+        chat.last_message_text ?? "",
+        product?.name ?? "",
+        lastByChat[chat.id]?.text ?? "",
+      ].join(" ").toLowerCase();
       return hay.includes(q);
     });
   }, [chats, filter, query, products, lastByChat]);
@@ -357,30 +385,41 @@ function ChatView() {
           {visibleChats.length ? visibleChats.map((chat) => {
             const product = chat.product_id ? products.find((p) => p.id === chat.product_id) : undefined;
             const last = lastByChat[chat.id];
-            const time = formatTime(last?.at ?? chat.updated_at);
+            const itemTitle = chat.item_title || product?.name || "";
+            const price = chat.price ?? product?.base_price ?? null;
+            const lastText = chat.last_message_text || last?.text || "Нет сообщений";
+            const time = formatTime(chat.last_message_at ?? last?.at ?? chat.updated_at);
             const isOut = last?.role === "assistant" || last?.role === "seller";
-            const letter = chat.buyer_name.trim().charAt(0).toUpperCase() || "?";
+            const unread = Boolean(chat.needs_attention) || (chat.unread_count ?? 0) > 0;
+            const read = chat.last_message_read === true;
             return (
               <button key={chat.id} onClick={() => openChat(chat.id)}
                 className="w-full min-w-0 flex items-center gap-3 px-2 py-3 rounded-2xl hover:bg-[#1C1C1E] transition-colors text-left">
-                <div className="w-14 h-14 rounded-[14px] bg-[#2C2C2E] flex items-center justify-center shrink-0 text-lg font-semibold text-[#8E8E93]">
-                  {letter}
-                </div>
+                <ChatThumb chat={chat} />
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
-                    <span className={`text-base text-white truncate ${chat.needs_attention ? "font-bold" : "font-semibold"}`}>{chat.buyer_name}</span>
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-base text-white truncate font-bold">{chat.buyer_name}</span>
+                      {chat.buyer_online && <span className="w-2 h-2 rounded-full bg-[#00D26A] shrink-0" title="Онлайн" />}
+                    </span>
                     <span className="text-xs text-[#8E8E93] shrink-0 flex items-center gap-1.5">
                       {time}
-                      {chat.needs_attention && <span className="w-2 h-2 rounded-full bg-[#A855F7]" />}
+                      {unread ? (
+                        <span className="w-2 h-2 rounded-full bg-[#A855F7]" title="Есть непрочитанное" />
+                      ) : isOut ? (
+                        read
+                          ? <CheckCheck className="w-4 h-4 text-[#0A84FF]" aria-label="Прочитано" />
+                          : <Check className="w-4 h-4 text-[#0A84FF]" aria-label="Отправлено" />
+                      ) : null}
                     </span>
                   </div>
-                  {product && (
-                    <p className="text-[13px] text-[#8E8E93] truncate mt-0.5">{product.name} · {Number(product.base_price).toLocaleString("ru-RU")} ₽</p>
+                  {(itemTitle || price != null) && (
+                    <p className="text-[13px] text-[#8E8E93] truncate mt-0.5">
+                      {itemTitle}
+                      {price != null ? `${itemTitle ? " · " : ""}${Number(price).toLocaleString("ru-RU")} ₽` : ""}
+                    </p>
                   )}
-                  <div className="flex items-center justify-between gap-2 mt-0.5">
-                    <p className={`text-sm truncate ${chat.needs_attention ? "text-white" : "text-[#8E8E93]"}`}>{last?.text ?? "Нет сообщений"}</p>
-                    {isOut && <Check className="w-4 h-4 text-[#0A84FF] shrink-0" />}
-                  </div>
+                  <p className={`text-sm truncate mt-0.5 ${unread ? "text-white" : "text-[#8E8E93]"}`}>{lastText}</p>
                 </div>
               </button>
             );

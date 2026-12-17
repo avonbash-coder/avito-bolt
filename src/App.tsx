@@ -22,6 +22,7 @@ import AiToolsView from "@/views/AiToolsView";
 import SettingsView from "@/views/SettingsView";
 import ProductsView from "@/views/ProductsView";
 import { supabase } from "@/lib/db";
+import { syncAvito } from "@/lib/api";
 
 type MenuItem = { id: string; label: string; icon: typeof LayoutDashboard };
 type Tab = "home" | "chats" | "stock" | "ai" | "profile";
@@ -327,6 +328,57 @@ function App() {
     return () => {
       disposed = true;
       removeListener?.();
+    };
+  }, []);
+
+  // Автосинк Авито: 45 с при visible, пауза при скрытой вкладке, backoff при
+  // ошибках. Параллельные вызовы схлопывает syncAvito() в api.ts.
+  useEffect(() => {
+    let stopped = false;
+    let timer: number | undefined;
+    let inFlight = false;
+    let failures = 0;
+    let nextAttemptAt = 0;
+    const BASE_MS = 45_000;
+    const MAX_MS = 10 * 60_000;
+
+    function schedule(delay: number) {
+      if (stopped) return;
+      nextAttemptAt = Date.now() + delay;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => { void tick(); }, delay);
+    }
+
+    async function tick() {
+      if (stopped) return;
+      if (document.visibilityState !== "visible" || inFlight) {
+        schedule(BASE_MS);
+        return;
+      }
+      inFlight = true;
+      try {
+        await syncAvito();
+        failures = 0;
+        schedule(BASE_MS);
+      } catch {
+        failures += 1;
+        schedule(Math.min(MAX_MS, BASE_MS * 2 ** Math.min(failures, 4)));
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    function onVisibilityChange() {
+      if (document.visibilityState !== "visible") return;
+      schedule(Math.max(0, nextAttemptAt - Date.now()));
+    }
+
+    schedule(0);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, []);
 

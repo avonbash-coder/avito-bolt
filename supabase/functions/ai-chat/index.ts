@@ -2,6 +2,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import { llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
 import { callLlmChain, DEFAULT_BASE_URL, DEFAULT_MODEL } from "../_shared/keys.ts";
 import { corsPreflight, resolveCors } from "../_shared/cors.ts";
+import { checkReplySafety, replySafetyReason } from "../_shared/guardrails.ts";
 import { aiDailyTokenLimit, aiTokenQuota, inQuietHours, quietHoursRetryAfterSec, waitForMessageSlot } from "../_shared/rate-limit.ts";
 import { getAvitoToken, getAvitoUserId, sendAvitoMessage } from "../_shared/avito.ts";
 
@@ -28,6 +29,10 @@ import { getAvitoToken, getAvitoUserId, sendAvitoMessage } from "../_shared/avit
  *   - Пост-валидация ответа ИИ (6.2):
  *       • стоп-слова (скидка/гарантия/возврат/обмен/купон…) — ответ НЕ
  *         отправляется, сохраняется черновиком, needs_attention = true;
+ *       • контакты/ссылки (телефон, email, URL, WhatsApp/Telegram/Viber/Skype,
+ *         «позвоните/напишите в/перейдём в») — ответ НЕ отправляется,
+ *         сохраняется черновиком, needs_attention = true, confidence = 0.4,
+ *         причина пишется в send_error;
  *       • числа/цены/сроки, которых нет в данных (товар, варианты, база
  *         знаний, переписка) — ответ заменяется безопасным «ответим позже»,
  *         покупателю уходит только безопасный текст;
@@ -161,15 +166,19 @@ Deno.serve(async (req: Request) => {
     const message = body?.message;
     // hub: true — вопрос продавца во вкладке «ИИ», а не сообщение покупателя
     const hub = body?.hub === true;
+    // avito-sync уже импортировал входящее — не вставляем его повторно.
+    const skipBuyerInsert = body?.skipBuyerInsert === true;
     if (!chatId || typeof message !== "string" || !message.trim()) {
       return jsonResponse({ error: "Нужны chatId и message" }, 400, corsHeaders);
     }
 
     // Save buyer message
-    const { error: msgErr } = await supabase.from("messages").insert({
-      chat_id: chatId, role: "buyer", text: message.trim(),
-    });
-    if (msgErr) throw new Error(msgErr.message);
+    if (!skipBuyerInsert) {
+      const { error: msgErr } = await supabase.from("messages").insert({
+        chat_id: chatId, role: "buyer", text: message.trim(),
+      });
+      if (msgErr) throw new Error(msgErr.message);
+    }
 
     // Load chat
     const { data: chat, error: chatErr } = await supabase
@@ -237,12 +246,17 @@ Deno.serve(async (req: Request) => {
           "Правило: когда покупатель подтвердил желание купить, вежливо попроси его назвать удобный способ связи (телефон или переписка здесь), поблагодари и сообщи, что заявка передана продавцу. Не выдумывай характеристики, которых нет в данных.",
         ].filter(Boolean).join("\n\n");
 
+    const historyRows = (history ?? []) as Array<{ role: string; text: string }>;
+    const lastHistory = historyRows[historyRows.length - 1];
+    const historyHasMessage = lastHistory?.role === "buyer" && lastHistory.text === message.trim();
     const llmMessages: Msg[] = [
       { role: "system", content: system },
-      ...(history ?? []).slice(-20).map((m: { role: string; text: string }) => ({
-        role: m.role === "seller" ? "assistant" : m.role === "assistant" ? "assistant" : "user",
+      ...historyRows.slice(-20).map((m): Msg => ({
+        role: m.role === "seller" || m.role === "assistant" ? "assistant" : "user",
         content: m.text,
       })),
+      // avito-sync мог не вставить входящее (ошибка БД) — не теряем его из промпта.
+      ...(skipBuyerInsert && !historyHasMessage ? [{ role: "user" as const, content: message.trim() }] : []),
     ];
 
     // ============ Дневная квота токенов ИИ (пункт 6.3) ============
@@ -272,11 +286,16 @@ Deno.serve(async (req: Request) => {
 
     /* ============ Пост-валидация ответа (пункт 6.2) ============ */
     let replyText = reply;
-    let verdict: "ok" | "numbers" | "stopword" = "ok";
+    let verdict: "ok" | "numbers" | "stopword" | "contact" = "ok";
+    let contactReason: string | null = null;
     if (!hub) {
+      const safety = checkReplySafety(reply);
       const lowerReply = reply.toLowerCase();
       const stopwordHit = REPLY_STOPWORDS.some((w) => lowerReply.includes(w));
-      if (stopwordHit) {
+      if (!safety.safe) {
+        verdict = "contact"; // телефон/email/ссылка/мессенджер — не отправляем
+        contactReason = replySafetyReason(safety);
+      } else if (stopwordHit) {
         verdict = "stopword"; // обещание, которое продавец не разрешал — не отправляем
       } else {
         // Числа/цены/сроки могут приходить ТОЛЬКО из базы: товар, варианты,
@@ -297,6 +316,7 @@ Deno.serve(async (req: Request) => {
       status: string;
       confidence: number | null;
       avitoMessageId?: string | null;
+      sendError?: string | null;
     }): Promise<string | null> {
       const { data: saved, error: saveErr } = await supabase
         .from("messages").insert({
@@ -305,6 +325,7 @@ Deno.serve(async (req: Request) => {
           text: replyText,
           status: fields.status,
           confidence: fields.confidence,
+          send_error: fields.sendError ?? null,
           ...(fields.avitoMessageId ? { avito_message_id: fields.avitoMessageId } : {}),
         }).select("id").maybeSingle();
       if (saveErr) {
@@ -349,13 +370,23 @@ Deno.serve(async (req: Request) => {
       if (!chat.avito_chat_id) {
         // Локальный тестовый чат: ответ только в базу, в Авито не идёт.
         sendStatus = "local";
-        messageId = await insertAssistantRow({ status: "draft", confidence });
+        const localError = verdict === "contact"
+          ? contactReason
+          : verdict === "stopword"
+            ? "Ответ ИИ содержал обещание (скидка/гарантия/возврат…), которое вы не разрешали. Отправка остановлена: проверьте черновик и ответьте вручную."
+            : null;
+        messageId = await insertAssistantRow({ status: "draft", confidence, sendError: localError });
         needsAttention = escalated; // как раньше: бейдж только при эскалации
+      } else if (verdict === "contact") {
+        // Контакты/ссылки: отправка остановлена, черновик ждёт продавца.
+        sendStatus = "blocked";
+        sendError = contactReason ?? "Ответ ИИ содержал контактные данные или ссылку. Отправка остановлена: проверьте черновик и ответьте вручную.";
+        messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
       } else if (verdict === "stopword") {
         // Стоп-слово: отправка остановлена, черновик ждёт продавца (6.2).
         sendStatus = "blocked";
-        messageId = await insertAssistantRow({ status: "draft", confidence });
         sendError = "Ответ ИИ содержал обещание (скидка/гарантия/возврат…), которое вы не разрешали. Отправка остановлена: проверьте черновик и ответьте вручную.";
+        messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
       } else {
         // Автопилот: выключен → черновик; тихие часы → черновик до утра.
         const { data: autopilotRow } = await supabase
@@ -364,14 +395,14 @@ Deno.serve(async (req: Request) => {
 
         if (!autopilot) {
           sendStatus = "draft";
-          messageId = await insertAssistantRow({ status: "draft", confidence });
           sendError = "Автопилот выключен: ответ ИИ сохранён черновиком и не ушёл покупателю. Перечитайте и отправьте вручную.";
+          messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
           needsAttention = true;
           escalated = true;
         } else if (inQuietHours()) {
           sendStatus = "quiet_hours";
-          messageId = await insertAssistantRow({ status: "draft", confidence });
           sendError = "Тихие часы (23:00–08:00): ответ ИИ сохранён черновиком и уйдёт после вашего взгляда утром.";
+          messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
           needsAttention = true;
           escalated = true;
         } else {
@@ -380,10 +411,10 @@ Deno.serve(async (req: Request) => {
           const slot = await waitForMessageSlot(supabase, 15_000);
           if (!slot.ok) {
             sendStatus = "rate_limited";
-            messageId = await insertAssistantRow({ status: "draft", confidence });
             sendError = slot.decision.reason === "rate_limit"
               ? "Лимит отправки сообщений (5 в минуту) исчерпан: ответ ИИ сохранён черновиком — отправьте его вручную через минуту."
               : "Пауза между сообщениями (8–25 с) ещё не прошла: ответ ИИ сохранён черновиком — отправьте его вручную.";
+            messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
             responseStatus = 429;
             needsAttention = true;
             escalated = true;
@@ -407,8 +438,8 @@ Deno.serve(async (req: Request) => {
               else needsAttention = triggerEsc ? true : false;
             } catch (e) {
               sendStatus = "failed";
-              messageId = await insertAssistantRow({ status: "failed", confidence });
               sendError = `Ответ ИИ не ушёл в Авито: ${e instanceof Error ? e.message : "ошибка отправки"}. Сохранён черновиком — отправьте вручную.`;
+              messageId = await insertAssistantRow({ status: "failed", confidence, sendError });
               needsAttention = true;
               escalated = true;
             }

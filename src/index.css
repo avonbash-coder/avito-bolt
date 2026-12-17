@@ -28,6 +28,28 @@
   scrollbar-color: #3A3A3C #000000;
 }
 
+/* Android 15 edge-to-edge: контент не должен заезжать под статус-бар и
+   кнопки навигации. env() работает благодаря viewport-fit=cover в index.html. */
+html,
+body,
+#root {
+  min-height: 100%;
+  background-color: #000000;
+}
+
+.app-header {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 0.75rem);
+}
+
+.app-bottom-nav {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.app-main {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 1rem);
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 6rem);
+}
+
 @layer components {
   .field {
     @apply w-full rounded-lg border border-[#3A3A3C] bg-[#2C2C2E] px-3 py-2 text-sm text-white outline-none transition-colors placeholder:text-[#8E8E93] focus:border-[#A855F7] focus:ring-2 focus:ring-[#A855F7]/30;

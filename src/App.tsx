@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { App as CapacitorApp } from "@capacitor/app";
 import {
   BarChart3, Bell, BookOpen, ClipboardList, Eye, FileText, Heart, Home, Image, LayoutDashboard,
   MessageCircle, MessageSquareText, Package, PackageOpen, Plus, RotateCcw, Search, Settings,
@@ -24,6 +25,9 @@ import { supabase } from "@/lib/db";
 
 type MenuItem = { id: string; label: string; icon: typeof LayoutDashboard };
 type Tab = "home" | "chats" | "stock" | "ai" | "profile";
+type NavState = { tab: Tab; menuItem: string | null };
+
+const NAV_STATE_KEY = "avito-nav";
 
 const menuGroups: { title: string; items: MenuItem[] }[] = [
   {
@@ -265,6 +269,66 @@ function App() {
   const [tab, setTab] = useState<Tab>("home");
   const [menuItem, setMenuItem] = useState<string | null>(null);
   const [unread, setUnread] = useState(0);
+  const navDepth = useRef(0);
+
+  // Каждый внутриэкранный переход — отдельная запись history, чтобы системная
+  // кнопка «Назад» на Android возвращала на предыдущий экран, а не закрывала APK.
+  useEffect(() => {
+    const initial: NavState = { tab: "home", menuItem: null };
+    window.history.replaceState({ [NAV_STATE_KEY]: true, ...initial }, "");
+
+    const onPopState = (event: PopStateEvent) => {
+      const state = event.state as (NavState & { [NAV_STATE_KEY]?: boolean }) | null;
+      if (navDepth.current > 0) navDepth.current -= 1;
+      if (state?.[NAV_STATE_KEY]) {
+        setTab(state.tab);
+        setMenuItem(state.menuItem);
+      } else {
+        setTab("home");
+        setMenuItem(null);
+      }
+    };
+
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  // Android backButton: есть внутренняя история — назад; иначе свернуть
+  // приложение (exitApp — запасной вариант, если minimize недоступен).
+  useEffect(() => {
+    let disposed = false;
+    let removeListener: (() => void) | undefined;
+
+    void (async () => {
+      const leaveApp = () => {
+        const minimized = CapacitorApp.minimizeApp?.();
+        if (minimized) void minimized.catch(() => { void CapacitorApp.exitApp(); });
+        else void CapacitorApp.exitApp();
+      };
+
+      try {
+        const handle = await CapacitorApp.addListener("backButton", () => {
+          if (navDepth.current > 0) {
+            window.history.back();
+            return;
+          }
+          leaveApp();
+        });
+        if (disposed) {
+          void handle.remove();
+          return;
+        }
+        removeListener = () => { void handle.remove(); };
+      } catch {
+        // В браузере плагина нет — обычная кнопка «Назад» работает через popstate.
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      removeListener?.();
+    };
+  }, []);
 
   // Бейдж на «Чатах»: реальное число диалогов, требующих ответа
   // (needs_attention = true). Счётчик обновляется сам при любом
@@ -297,31 +361,49 @@ function App() {
     { id: "profile", icon: User, label: "Меню" },
   ];
 
-  function openMenu(id: string) {
+  const pushNav = useCallback((nextTab: Tab, nextMenu: string | null) => {
+    window.history.pushState({ [NAV_STATE_KEY]: true, tab: nextTab, menuItem: nextMenu }, "");
+    navDepth.current += 1;
+  }, []);
+
+  const openMenu = useCallback((id: string) => {
+    pushNav(tab, id);
     setMenuItem(id);
-  }
+  }, [tab, pushNav]);
+
+  const closeMenu = useCallback(() => {
+    if (navDepth.current > 0) window.history.back();
+    else setMenuItem(null);
+  }, []);
+
+  const selectTab = useCallback((id: Tab) => {
+    if (id === tab && menuItem === null) return;
+    pushNav(id, null);
+    setMenuItem(null);
+    setTab(id);
+  }, [tab, menuItem, pushNav]);
 
   return (
     <div className="min-h-screen bg-black text-white flex justify-center">
       <div className="w-full max-w-md flex flex-col min-h-screen relative">
-        <main className="flex-1 overflow-y-auto p-4 pb-24">
+        <main className="flex-1 overflow-y-auto p-4 app-main">
           {menuItem ? (() => { const View = tabView(menuItem); return <View />; })()
-            : tab === "home" ? <HomeScreen onOpenChats={() => setTab("chats")} onOpen={openMenu} />
+            : tab === "home" ? <HomeScreen onOpenChats={() => selectTab("chats")} onOpen={openMenu} />
             : tab === "chats" ? <ChatView />
             : tab === "stock" ? <StockView />
             : tab === "ai" ? <AiHubView onOpenMenu={openMenu} />
             : <ProfileScreen onOpen={openMenu} />}
         </main>
         {menuItem && (
-          <div className="fixed top-0 left-0 right-0 z-40 max-w-md mx-auto bg-[#1C1C1E] px-4 py-3 flex items-center gap-3">
-            <button onClick={() => setMenuItem(null)} className="text-white text-lg">‹</button>
+          <div className="fixed top-0 left-0 right-0 z-40 max-w-md mx-auto bg-[#1C1C1E] px-4 pb-3 app-header flex items-center gap-3">
+            <button onClick={closeMenu} className="text-white text-lg">‹</button>
             <span className="text-sm text-white">{menuGroups.flatMap((g) => g.items).find((i) => i.id === menuItem)?.label ?? ""}</span>
           </div>
         )}
         {!menuItem && (
-          <nav className="fixed bottom-0 left-0 right-0 z-40 max-w-md mx-auto bg-[#1C1C1E] border-t border-[#2C2C2E] flex">
+          <nav className="fixed bottom-0 left-0 right-0 z-40 max-w-md mx-auto bg-[#1C1C1E] border-t border-[#2C2C2E] flex app-bottom-nav">
             {tabs.map(({ id, icon: Icon, label }) => (
-              <button key={id} onClick={() => { setMenuItem(null); setTab(id); }} className={`flex-1 flex flex-col items-center py-3 gap-1 transition-colors ${tab === id ? "text-[#A855F7]" : "text-[#8E8E93]"}`}>
+              <button key={id} onClick={() => selectTab(id)} className={`flex-1 flex flex-col items-center py-3 gap-1 transition-colors ${tab === id ? "text-[#A855F7]" : "text-[#8E8E93]"}`}>
                 <span className="relative">
                   <Icon className="w-6 h-6" />
                   {id === "chats" && unread > 0 && (

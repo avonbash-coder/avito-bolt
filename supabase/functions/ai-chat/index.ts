@@ -401,7 +401,7 @@ Deno.serve(async (req: Request) => {
         messageId = await insertAssistantRow({ status: "sent", confidence, sendError: localError });
         needsAttention = escalated; // как раньше: бейдж только при эскалации
       } else if (escalated) {
-        // ИИ не уверен: не отправляем и не создаём черновик — чат ждёт продавца.
+        // ИИ не уверен: один черновик для продавца, без отправки.
         sendStatus = "blocked";
         sendError = verdict === "contact"
           ? (contactReason ?? "ИИ предложил контакт или ссылку. Ответьте вручную.")
@@ -412,8 +412,10 @@ Deno.serve(async (req: Request) => {
               : "ИИ не уверен в ответе. Ответьте вручную.";
         needsAttention = true;
         aiHandled = true;
+        await supabase.from("messages").delete().eq("chat_id", chatId).eq("status", "draft");
+        messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
       } else {
-        // Автопилот: выключен → не отправляем; тихие часы → не отправляем.
+        // Автопилот: выключен → черновик; тихие часы → не отправляем.
         const { data: autopilotRow } = await supabase
           .from("settings").select("autopilot_enabled").eq("id", 1).maybeSingle();
         const autopilot = autopilotRow?.autopilot_enabled ?? true;
@@ -423,6 +425,8 @@ Deno.serve(async (req: Request) => {
           sendError = "Автопилот выключен: ответ не отправлен. Ответьте вручную.";
           needsAttention = true;
           aiHandled = true;
+          await supabase.from("messages").delete().eq("chat_id", chatId).eq("status", "draft");
+          messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
         } else if (inQuietHours()) {
           sendStatus = "quiet_hours";
           sendError = "Тихие часы (01:00–08:00): ответ не отправлен. Ответьте утром.";
@@ -441,6 +445,8 @@ Deno.serve(async (req: Request) => {
             responseStatus = 429;
             needsAttention = true;
             aiHandled = true;
+            await supabase.from("messages").delete().eq("chat_id", chatId).eq("status", "draft");
+            messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
           } else {
             try {
               const avitoToken = await getAvitoToken();
@@ -473,6 +479,14 @@ Deno.serve(async (req: Request) => {
               needsAttention = true;
               escalated = true;
               aiHandled = true;
+              await supabase.from("messages").delete().eq("chat_id", chatId).eq("status", "draft");
+              try {
+                messageId = await insertAssistantRow({ status: "draft", confidence, sendError: errorText });
+              } catch (saveError) {
+                console.error("[ai-chat] failed to save draft", {
+                  message: saveError instanceof Error ? saveError.message : String(saveError),
+                });
+              }
             }
           }
         }

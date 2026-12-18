@@ -38,6 +38,7 @@ export type Chat = {
   deleted_at?: string | null;
   deleted_reason?: string | null;
   ai_handled_at?: string | null;
+  seller_active_at?: string | null;
   created_at: string;
   updated_at: string;
 };

@@ -263,9 +263,18 @@ const SERVICE_CHAT_TYPES = new Set(["support", "system", "service", "notificatio
 
 // Не долбим ai-chat каждые 45 секунд, если он упал/не сохранил ответ.
 const AI_RETRY_COOLDOWN_MS = 10 * 60_000;
-// Даём продавцу полчаса ответить самому; ИИ включается после этого окна.
-const SELLER_REPLY_WINDOW_MS = 30 * 60_000;
+// Активный диалог: покупатель писал в течение часа после последнего ответа.
+const SESSION_GAP_MS = 60 * 60_000;
+// Пока продавец в чате, ИИ не вмешивается.
+const SELLER_ACTIVE_MS = 15 * 60_000;
 const aiAttempts = new Map<string, number>();
+
+/** Стабильная «случайная» задержка в минутах: одна и та же для сообщения. */
+function stableDelayMinutes(seed: string, min: number, max: number): number {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0;
+  return min + (Math.abs(hash) % (max - min + 1));
+}
 
 // Авито отдаёт чаты страницами. Раньше запрашивались только первые 50,
 // поэтому старые диалоги не попадали в базу и список выглядел неполным.
@@ -814,7 +823,7 @@ Deno.serve(async (req: Request) => {
 
       const { data: foundChat } = await supabase
         .from("chats")
-        .select("id, buyer_name, item_title, status, deleted_at, ai_handled_at")
+        .select("id, buyer_name, item_title, status, deleted_at, ai_handled_at, seller_active_at")
         .eq("avito_chat_id", avitoChatId)
         .maybeSingle();
 
@@ -835,7 +844,7 @@ Deno.serve(async (req: Request) => {
             buyer_online: initialMetadata.buyerOnline,
             last_message_read: initialMetadata.lastMessageRead,
           })
-          .select("id, buyer_name, item_title, status, deleted_at, ai_handled_at")
+          .select("id, buyer_name, item_title, status, deleted_at, ai_handled_at, seller_active_at")
           .maybeSingle();
         if (error) throw new Error(error.message);
         localChat = created;
@@ -935,7 +944,32 @@ Deno.serve(async (req: Request) => {
       const lastBuyerAt = realLastAt ? new Date(realLastAt).getTime() : 0;
       const aiHandledAt = chatRow.ai_handled_at ? new Date(chatRow.ai_handled_at).getTime() : 0;
       const alreadyHandled = Boolean(aiHandledAt && lastBuyerAt && aiHandledAt >= lastBuyerAt);
-      const withinSellerWindow = lastBuyerAt > 0 && Date.now() - lastBuyerAt < SELLER_REPLY_WINDOW_MS;
+
+      const { data: lastAnswer } = await supabase
+        .from("messages")
+        .select("role, created_at")
+        .eq("chat_id", chatRow.id)
+        .in("role", ["assistant", "seller"])
+        .eq("status", "sent")
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      const lastSentAt = lastAnswer?.created_at ? new Date(lastAnswer.created_at).getTime() : 0;
+      const lastAnswerAt = Math.max(lastSentAt, aiHandledAt);
+      const lastAnswerRole = aiHandledAt > lastSentAt ? "assistant" : (lastAnswer?.role ?? null);
+      const newChat = !foundChat;
+      const sessionActive = Boolean(lastAnswerAt && lastBuyerAt && lastBuyerAt - lastAnswerAt < SESSION_GAP_MS);
+      const firstAfterPause = !newChat && (!lastAnswerAt || (lastBuyerAt > 0 && lastBuyerAt - lastAnswerAt >= SESSION_GAP_MS));
+      const delayKind = newChat ? "new" : sessionActive && lastAnswerRole !== "seller" ? "active" : "first";
+      const delayMin = newChat
+        ? stableDelayMinutes(`${chatRow.id}:${realLastAt}:new`, 2, 5)
+        : sessionActive && lastAnswerRole !== "seller"
+          ? stableDelayMinutes(`${chatRow.id}:${realLastAt}:active`, 1, 3)
+          : stableDelayMinutes(`${chatRow.id}:${realLastAt}:${delayKind}`, 20, 30);
+      const replyAfter = lastBuyerAt > 0 ? lastBuyerAt + delayMin * 60_000 : 0;
+      const withinSellerWindow = lastBuyerAt > 0 && Date.now() < replyAfter;
+      const sellerActiveAt = chatRow.seller_active_at ? new Date(chatRow.seller_active_at).getTime() : 0;
+      const sellerActive = Boolean(sellerActiveAt && Date.now() - sellerActiveAt < SELLER_ACTIVE_MS);
       const lastAttemptAt = aiAttempts.get(chatRow.id) ?? 0;
       const withinCooldown = candidateExistedBefore
         && lastAttemptAt > (realLastAt ? new Date(realLastAt).getTime() : 0)
@@ -951,6 +985,7 @@ Deno.serve(async (req: Request) => {
       else if (hasSentAnswer) aiSkipReason = "already_answered";
       else if (hasAnyAnswer) aiSkipReason = "draft_waiting_seller";
       else if (alreadyHandled) aiSkipReason = "already_handled";
+      else if (sellerActive) aiSkipReason = "seller_active";
       else if (withinSellerWindow) aiSkipReason = "seller_window";
       else if (inQuietHours()) aiSkipReason = "quiet_hours";
       else if (!candidateText) aiSkipReason = "empty_message_text";
@@ -978,6 +1013,13 @@ Deno.serve(async (req: Request) => {
           cooldown: withinCooldown,
           alreadyHandled,
           withinSellerWindow,
+          newChat,
+          sessionActive,
+          firstAfterPause,
+          lastAnswerRole,
+          delayMin,
+          replyAfter: replyAfter ? new Date(replyAfter).toISOString() : null,
+          sellerActive,
           reason: aiSkipReason,
         });
       }

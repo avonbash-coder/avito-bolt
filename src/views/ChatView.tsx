@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCheck, ChevronDown, ChevronLeft, Loader2, MoreVertical, Package, Plus, RefreshCw, ScanSearch, Search, Send, Sparkles, StickyNote, Trash2, X } from "lucide-react";
 import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate, type WaitlistKind } from "@/lib/db";
-import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT, scanWaitlist, deleteChat as deleteChatRequest, type WaitlistCandidate } from "@/lib/api";
+import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT, scanWaitlist, deleteChat as deleteChatRequest, purgeChat as purgeChatRequest, restoreTrashedChat as restoreTrashedChatRequest, type WaitlistCandidate } from "@/lib/api";
 import { playEscalationSound, playNotificationSound } from "@/lib/sound";
 import { registerBackHandler } from "@/lib/back";
 import { OPEN_CHAT_EVENT, takePendingChat } from "@/lib/nav";
@@ -277,6 +277,7 @@ function ChatView() {
   const [products, setProducts] = useState<Product[]>([]);
   const [templates, setTemplates] = useState<ReplyTemplate[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [activeChat, setActiveChat] = useState<Chat | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [inputFocused, setInputFocused] = useState(false);
@@ -415,6 +416,18 @@ function ChatView() {
     setActiveId(id);
     setMessages([]);
     const chat = chatsRef.current.find((item) => item.id === id);
+    if (chat) {
+      setActiveChat(null);
+    } else {
+      // Чат из корзины: в списке его нет, но переписку можно перечитать.
+      void supabase.from("chats").select("*").eq("id", id).maybeSingle()
+        .then(({ data }) => {
+          if (!data) return;
+          setActiveChat(data as Chat);
+          if (data.avito_chat_id) setMode("seller");
+        })
+        .catch(() => undefined);
+    }
     if (chat?.avito_chat_id) setMode("seller");
     if (chat?.avito_chat_id && !syncedChatsRef.current.has(id)) {
       syncedChatsRef.current.add(id);
@@ -445,6 +458,7 @@ function ChatView() {
 
   const backToList = useCallback(() => {
     setActiveId(null);
+    setActiveChat(null);
     setMessages([]);
     void refresh();
   }, [refresh]);
@@ -664,7 +678,39 @@ function ChatView() {
     }
   }
 
-  const current = chats.find((chat) => chat.id === activeId) ?? null;
+  const current = chats.find((chat) => chat.id === activeId) ?? (activeChat?.id === activeId ? activeChat : null);
+
+  async function restoreCurrentChat() {
+    if (!current) return;
+    setError("");
+    try {
+      const result = await restoreTrashedChatRequest(current.id);
+      if (result.data?.restored === false) {
+        setError("Чат уже вернули или он не найден.");
+        return;
+      }
+      setActiveChat(null);
+      await refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось вернуть чат");
+    }
+  }
+
+  async function purgeCurrentChat() {
+    if (!current) return;
+    if (!window.confirm(`Удалить чат с «${current.buyer_name}» навсегда? Сообщения и связанные лиды удалятся из базы.`)) return;
+    setError("");
+    try {
+      const result = await purgeChatRequest(current.id);
+      if (result.data?.purged === false) {
+        setError("Чат не найден.");
+        return;
+      }
+      backToList();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось удалить чат навсегда");
+    }
+  }
   // Старый импорт и повторная синхронизация могли оставить две копии одного
   // сообщения: assistant/draft и seller/sent. Показываем только sent.
   const dedupedMessages = (() => {
@@ -913,6 +959,16 @@ function ChatView() {
         </div>
       )}
 
+      {current.deleted_at && (
+        <div className="mx-3 my-2 flex items-center justify-between gap-2 rounded-xl bg-[#2C2C2E] px-3 py-2 text-xs shrink-0">
+          <span className="text-[#8E8E93]">Чат в корзине</span>
+          <div className="flex items-center gap-3">
+            <button onClick={() => void restoreCurrentChat()} className="text-[#A855F7]">Вернуть</button>
+            <button onClick={() => void purgeCurrentChat()} className="text-[#FF6B5E]">Удалить навсегда</button>
+          </div>
+        </div>
+      )}
+
       <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 space-y-2">
         {draftCount > 0 && (
           <div className="flex items-center justify-between gap-2 px-1 pb-1 text-[11px] text-[#8E8E93]">
@@ -975,6 +1031,7 @@ function ChatView() {
         <div ref={bottomRef} />
       </div>
 
+      {!current.deleted_at && (
       <div className="shrink-0 px-3 pb-2">
         {templates.length > 0 && (
           <div className="px-1 pt-2 pb-1 flex gap-2 overflow-x-auto">
@@ -1021,8 +1078,9 @@ function ChatView() {
             {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
           </button>
         </div>
-        {error && <p className="text-xs text-[#FF6B5E] pt-1.5">{error}</p>}
       </div>
+      )}
+      {error && <p className="px-3 pb-2 text-xs text-[#FF6B5E]">{error}</p>}
     </div>
   );
 

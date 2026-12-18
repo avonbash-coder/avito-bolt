@@ -3,6 +3,7 @@ import { Activity, Bot, CheckCircle2, KeyRound, Loader2, Pencil, Plus, Save, Shi
 import { aiKeysActivate, aiKeysCheck, aiKeysCreate, aiKeysDelete, aiKeysList, aiKeysUpdate, getSettings, saveSettings, avitoApi, runAiTool, cleanupChats, loadTrash, purgeChat, restoreTrashedChat as restoreTrashedChatRequest, ApiError } from "@/lib/api";
 import type { AiKeyRecord, AiKeyStatus, Chat, Settings } from "@/lib/db";
 import { Button } from "@/components/ui";
+import { requestOpenChat } from "@/lib/nav";
 
 // Модель хранится в базе ЧИСТЫМ кодом (например "glm-4.5-flash") — именно его
 // отправляет бэкенд в API. Красивая подпись с припиской — только для списка.
@@ -660,6 +661,8 @@ function SettingsView() {
                   </div>
                 </div>
                 <div className="flex items-center justify-end gap-3">
+                  <button onClick={() => requestOpenChat(item.id)}
+                    className="text-xs text-[#0A84FF]">Открыть</button>
                   <button onClick={() => void restoreTrashedChat(item.id)} disabled={trashBusy}
                     className="text-xs text-[#A855F7]">Вернуть</button>
                   <button onClick={() => void purgeTrashedChat(item)} disabled={trashBusy}

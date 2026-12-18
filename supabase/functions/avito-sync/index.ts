@@ -1,5 +1,6 @@
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { corsPreflight, resolveCors } from "../_shared/cors.ts";
+import { inQuietHours } from "../_shared/rate-limit.ts";
 
 /*
  * avito-sync — импорт чатов и сообщений из мессенджера Авито в базу.
@@ -262,6 +263,8 @@ const SERVICE_CHAT_TYPES = new Set(["support", "system", "service", "notificatio
 
 // Не долбим ai-chat каждые 45 секунд, если он упал/не сохранил ответ.
 const AI_RETRY_COOLDOWN_MS = 10 * 60_000;
+// Даём продавцу полчаса ответить самому; ИИ включается после этого окна.
+const SELLER_REPLY_WINDOW_MS = 30 * 60_000;
 const aiAttempts = new Map<string, number>();
 
 // Авито отдаёт чаты страницами. Раньше запрашивались только первые 50,
@@ -811,7 +814,7 @@ Deno.serve(async (req: Request) => {
 
       const { data: foundChat } = await supabase
         .from("chats")
-        .select("id, buyer_name, item_title, status, deleted_at")
+        .select("id, buyer_name, item_title, status, deleted_at, ai_handled_at")
         .eq("avito_chat_id", avitoChatId)
         .maybeSingle();
 
@@ -832,7 +835,7 @@ Deno.serve(async (req: Request) => {
             buyer_online: initialMetadata.buyerOnline,
             last_message_read: initialMetadata.lastMessageRead,
           })
-          .select("id, buyer_name, item_title, status, deleted_at")
+          .select("id, buyer_name, item_title, status, deleted_at, ai_handled_at")
           .maybeSingle();
         if (error) throw new Error(error.message);
         localChat = created;
@@ -916,6 +919,10 @@ Deno.serve(async (req: Request) => {
         }
       }
 
+      if (realLastMsg?.direction === "out" || hasSentAnswer) {
+        await supabase.from("messages").delete().eq("chat_id", chatRow.id).eq("status", "draft");
+      }
+
       const actualLast = messages.length
         ? messages.reduce((a, b) => (createdSortValue(b.created) >= createdSortValue(a.created) ? b : a))
         : chat.last_message ?? null;
@@ -925,6 +932,10 @@ Deno.serve(async (req: Request) => {
         ? await messageExists(supabase, chatRow.id, "buyer", candidateText)
         : false;
       const realLastAt = avitoCreatedToIso(realLastMsg?.created);
+      const lastBuyerAt = realLastAt ? new Date(realLastAt).getTime() : 0;
+      const aiHandledAt = chatRow.ai_handled_at ? new Date(chatRow.ai_handled_at).getTime() : 0;
+      const alreadyHandled = Boolean(aiHandledAt && lastBuyerAt && aiHandledAt >= lastBuyerAt);
+      const withinSellerWindow = lastBuyerAt > 0 && Date.now() - lastBuyerAt < SELLER_REPLY_WINDOW_MS;
       const lastAttemptAt = aiAttempts.get(chatRow.id) ?? 0;
       const withinCooldown = candidateExistedBefore
         && lastAttemptAt > (realLastAt ? new Date(realLastAt).getTime() : 0)
@@ -939,6 +950,9 @@ Deno.serve(async (req: Request) => {
       else if (realLastMsg.direction !== "in") aiSkipReason = `last_message_${realLastMsg.direction ?? "unknown"}`;
       else if (hasSentAnswer) aiSkipReason = "already_answered";
       else if (hasAnyAnswer) aiSkipReason = "draft_waiting_seller";
+      else if (alreadyHandled) aiSkipReason = "already_handled";
+      else if (withinSellerWindow) aiSkipReason = "seller_window";
+      else if (inQuietHours()) aiSkipReason = "quiet_hours";
       else if (!candidateText) aiSkipReason = "empty_message_text";
       else if (chatRow.status === "closed") aiSkipReason = "chat_closed";
       else if (withinCooldown) aiSkipReason = "ai_cooldown";
@@ -962,6 +976,8 @@ Deno.serve(async (req: Request) => {
           hasSentAnswer,
           candidateExistedBefore,
           cooldown: withinCooldown,
+          alreadyHandled,
+          withinSellerWindow,
           reason: aiSkipReason,
         });
       }

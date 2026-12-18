@@ -407,6 +407,7 @@ async function dispatchSendMessage(
       messageId = saved?.id ?? null;
     }
     await supabase.from("chats").update({ needs_attention: false, updated_at: new Date().toISOString() }).eq("id", localChatId);
+    await supabase.from("messages").delete().eq("chat_id", localChatId).eq("status", "draft");
     return jsonResponse({ data: { sent: false, local: true, messageId } }, 200, cors);
   }
 
@@ -437,6 +438,7 @@ async function dispatchSendMessage(
         }
       }
       if (target.status === "sent") {
+        await supabase.from("messages").delete().eq("chat_id", localChatId).eq("status", "draft");
         return jsonResponse({ data: { sent: true, duplicate: true, messageId: target.id } }, 200, cors);
       }
       const { data: claimed } = await supabase
@@ -454,6 +456,7 @@ async function dispatchSendMessage(
           return jsonResponse({ data: { sent: false, pending: true, duplicate: true, messageId: again.id } }, 200, cors);
         }
         if (again?.status === "sent") {
+          await supabase.from("messages").delete().eq("chat_id", localChatId).eq("status", "draft");
           return jsonResponse({ data: { sent: true, duplicate: true, messageId: again.id } }, 200, cors);
         }
       }
@@ -499,6 +502,7 @@ async function dispatchSendMessage(
         }).eq("id", claimedId).eq("chat_id", localChatId);
       }
       await supabase.from("chats").update({ needs_attention: false, updated_at: new Date().toISOString() }).eq("id", localChatId);
+      await supabase.from("messages").delete().eq("chat_id", localChatId).eq("status", "draft");
       return jsonResponse({ data: { sent: true, avitoMessageId: null, messageId, needsSync: true } }, 200, cors);
     }
 
@@ -561,6 +565,7 @@ async function dispatchSendMessage(
     }
 
     await supabase.from("chats").update({ needs_attention: false, updated_at: new Date().toISOString() }).eq("id", localChatId);
+    await supabase.from("messages").delete().eq("chat_id", localChatId).eq("status", "draft");
   }
 
   return jsonResponse({ data: { sent: true, avitoMessageId, messageId, duplicate } }, 200, cors);

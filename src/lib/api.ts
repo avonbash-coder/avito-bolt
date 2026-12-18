@@ -63,10 +63,10 @@ export type ChatReplyResult = {
   leadCreated: boolean;
   confidence: number | null;
   escalated: boolean;
-  /** sent — ушло покупателю в Авито; local — тестовый чат; draft — автопилот
-   *  выключен; blocked — стоп-слово/контакты/ссылки (6.2); quiet_hours /
-   *  rate_limited — лимиты этапа 1; failed — сбой Авито; skipped — режим «ИИ». */
-  sendStatus?: "sent" | "local" | "draft" | "blocked" | "quiet_hours" | "rate_limited" | "failed" | "skipped";
+  /** sent — ушло покупателю в Авито; local — тестовый чат; blocked — ИИ
+   *  не уверен или автопилот выключен; quiet_hours / rate_limited — лимиты
+   *  этапа 1; failed — сбой Авито; skipped — режим «ИИ». */
+  sendStatus?: "sent" | "local" | "blocked" | "quiet_hours" | "rate_limited" | "failed" | "skipped";
   /** При sendStatus "quiet_hours" или "rate_limited": секунд до следующей попытки. */
   retry_after_s?: number;
   sent?: boolean;

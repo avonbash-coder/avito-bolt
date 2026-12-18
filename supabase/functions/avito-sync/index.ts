@@ -622,7 +622,9 @@ async function fetchAllChats(
         pageHasKnownActivity = true;
         if (activity > pageMaxActivity) pageMaxActivity = activity;
       }
-      if (cutoffMs != null && (activity == null || activity < cutoffMs)) {
+      // Без времени чат не считаем старым: иначе новый диалог без меток
+      // Авито молча пропадал бы из синхронизации навсегда.
+      if (cutoffMs != null && activity != null && activity < cutoffMs) {
         skippedOld++;
         continue;
       }

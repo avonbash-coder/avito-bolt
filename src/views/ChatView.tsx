@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCheck, ChevronLeft, Loader2, MoreVertical, Package, Plus, RefreshCw, ScanSearch, Search, Send, Sparkles, StickyNote, Trash2, X } from "lucide-react";
-import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate } from "@/lib/db";
+import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate, type WaitlistKind } from "@/lib/db";
 import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT, scanWaitlist, type WaitlistCandidate } from "@/lib/api";
 import { playEscalationSound, playNotificationSound } from "@/lib/sound";
 import { registerBackHandler } from "@/lib/back";
@@ -78,6 +78,90 @@ function scanCandidateKey(candidate: WaitlistCandidate): string {
   return `${candidate.chatId}:${candidate.desired}`;
 }
 
+const KIND_ORDER: WaitlistKind[] = ["waitlist", "deferred", "follow_up"];
+
+const KIND_META: Record<WaitlistKind, { label: string; hint: string; badge: string }> = {
+  waitlist: {
+    label: "Лист ожидания",
+    hint: "Товара сейчас нет, покупатель согласился ждать.",
+    badge: "bg-[#2A1B3D] text-[#C084FC]",
+  },
+  deferred: {
+    label: "Отложенная покупка",
+    hint: "Покупатель хочет купить, но отложил на потом.",
+    badge: "bg-[#1C2A3D] text-[#64B5F6]",
+  },
+  follow_up: {
+    label: "Follow-up",
+    hint: "Покупатель вернётся после замеров или раздумий.",
+    badge: "bg-[#2C2C2E] text-[#8E8E93]",
+  },
+};
+
+function candidateKind(candidate: WaitlistCandidate): WaitlistKind {
+  return candidate.kind && KIND_META[candidate.kind] ? candidate.kind : "waitlist";
+}
+
+function ScanCandidateCard({
+  candidate, isAdded, adding, onAdd, onSkip, onOpenChat,
+}: {
+  candidate: WaitlistCandidate;
+  isAdded: boolean;
+  adding: boolean;
+  onAdd: () => void;
+  onSkip: () => void;
+  onOpenChat: () => void;
+}) {
+  const kind = candidateKind(candidate);
+  const meta = KIND_META[kind];
+  return (
+    <div className="rounded-2xl bg-[#2C2C2E] p-3 space-y-2.5">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p className="font-semibold text-white text-sm truncate">{candidate.buyerName}</p>
+          <p className="text-xs text-[#8E8E93] truncate">{candidate.product || "Товар не определён"}</p>
+        </div>
+        <span className="text-[10px] text-[#8E8E93] shrink-0">уверенность {Math.round(candidate.confidence * 100)}%</span>
+      </div>
+      <span className={`inline-flex text-[10px] px-2 py-0.5 rounded-full ${meta.badge}`}>{meta.label}</span>
+      {candidate.desired && (
+        <p className="text-xs text-[#8E8E93]"><span className="text-white">Нужно:</span> {candidate.desired}</p>
+      )}
+      {candidate.quote && (
+        <div className="rounded-xl bg-[#1C1C1E] p-2.5">
+          <p className="text-[10px] uppercase tracking-wide text-[#8E8E93]">Фраза покупателя</p>
+          <p className="text-xs text-white/90 mt-1 whitespace-pre-wrap">«{candidate.quote}»</p>
+        </div>
+      )}
+      {candidate.reason && (
+        <p className="text-xs text-[#C084FC]"><span className="text-[#8E8E93]">Почему:</span> {candidate.reason}</p>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        {candidate.alreadyExists ? (
+          <span className="px-4 py-2 rounded-full text-sm bg-[#0F2B1D] text-[#00D26A]">Уже в листе</span>
+        ) : isAdded ? (
+          <span className="px-4 py-2 rounded-full text-sm bg-[#0F2B1D] text-[#00D26A] flex items-center gap-1.5">
+            <Check className="w-4 h-4" /> Добавлено
+          </span>
+        ) : (
+          <Button variant="primary" onClick={onAdd} disabled={adding}>
+            {adding ? "Добавляю…" : "Добавить"}
+          </Button>
+        )}
+        {!candidate.alreadyExists && !isAdded && (
+          <Button variant="secondary" onClick={onSkip}>Пропустить</Button>
+        )}
+        {candidate.chatId && (
+          <button type="button" onClick={onOpenChat}
+            className="text-xs text-[#A855F7] underline px-1 py-2">
+            Открыть чат в приложении
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ScanWaitlistSheet({
   open, days, onDays, scanning, error, candidates, meta, added, addingKey,
   onScan, onAdd, onSkip, onOpenChat, onClose,
@@ -110,7 +194,7 @@ function ScanWaitlistSheet({
               <ScanSearch className="w-5 h-5 text-[#A855F7]" /> Сканировать чаты
             </p>
             <p className="text-xs text-[#8E8E93] mt-1">
-              Найду заявки в лист ожидания по уже загруженным чатам. Покупателям ничего не отправляется.
+              Найду лист ожидания, отложенные покупки и follow-up по уже загруженным чатам. Покупателям ничего не отправляется.
             </p>
           </div>
           <button onClick={onClose} aria-label="Закрыть" title="Закрыть" className="text-[#8E8E93] hover:text-white shrink-0">
@@ -152,53 +236,32 @@ function ScanWaitlistSheet({
           <p className="rounded-xl bg-[#2C2C2E] p-3 text-sm text-[#8E8E93] text-center">Новых заявок не найдено.</p>
         )}
 
-        {candidates.map((candidate) => {
-          const key = scanCandidateKey(candidate);
-          const isAdded = added.has(key);
+        {KIND_ORDER.map((kind) => {
+          const group = candidates.filter((candidate) => candidateKind(candidate) === kind);
+          if (!group.length) return null;
+          const meta = KIND_META[kind];
           return (
-            <div key={key} className="rounded-2xl bg-[#2C2C2E] p-3 space-y-2.5">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="font-semibold text-white text-sm truncate">{candidate.buyerName}</p>
-                  <p className="text-xs text-[#8E8E93] truncate">{candidate.product || "Товар не определён"}</p>
-                </div>
-                <span className="text-[10px] text-[#8E8E93] shrink-0">уверенность {Math.round(candidate.confidence * 100)}%</span>
+            <section key={kind} className="space-y-2">
+              <div className="flex items-baseline justify-between gap-2 pt-1">
+                <p className="text-sm font-semibold text-white">{meta.label}</p>
+                <span className="text-[10px] text-[#8E8E93]">{group.length}</span>
               </div>
-              {candidate.desired && (
-                <p className="text-xs text-[#8E8E93]"><span className="text-white">Нужно:</span> {candidate.desired}</p>
-              )}
-              {candidate.quote && (
-                <div className="rounded-xl bg-[#1C1C1E] p-2.5">
-                  <p className="text-[10px] uppercase tracking-wide text-[#8E8E93]">Фраза покупателя</p>
-                  <p className="text-xs text-white/90 mt-1 whitespace-pre-wrap">«{candidate.quote}»</p>
-                </div>
-              )}
-              {candidate.reason && (
-                <p className="text-xs text-[#C084FC]"><span className="text-[#8E8E93]">Почему:</span> {candidate.reason}</p>
-              )}
-              <div className="flex flex-wrap items-center gap-2">
-                {candidate.alreadyExists ? (
-                  <span className="px-4 py-2 rounded-full text-sm bg-[#0F2B1D] text-[#00D26A]">Уже в листе</span>
-                ) : isAdded ? (
-                  <span className="px-4 py-2 rounded-full text-sm bg-[#0F2B1D] text-[#00D26A] flex items-center gap-1.5">
-                    <Check className="w-4 h-4" /> Добавлено
-                  </span>
-                ) : (
-                  <Button variant="primary" onClick={() => onAdd(candidate)} disabled={addingKey === key}>
-                    {addingKey === key ? "Добавляю…" : "Добавить"}
-                  </Button>
-                )}
-                {!candidate.alreadyExists && !isAdded && (
-                  <Button variant="secondary" onClick={() => onSkip(candidate)}>Пропустить</Button>
-                )}
-                {candidate.chatId && (
-                  <button type="button" onClick={() => onOpenChat(candidate.chatId)}
-                    className="text-xs text-[#A855F7] underline px-1 py-2">
-                    Открыть чат в приложении
-                  </button>
-                )}
-              </div>
-            </div>
+              <p className="text-[11px] text-[#8E8E93] -mt-1">{meta.hint}</p>
+              {group.map((candidate) => {
+                const key = scanCandidateKey(candidate);
+                return (
+                  <ScanCandidateCard
+                    key={key}
+                    candidate={candidate}
+                    isAdded={added.has(key)}
+                    adding={addingKey === key}
+                    onAdd={() => onAdd(candidate)}
+                    onSkip={() => onSkip(candidate)}
+                    onOpenChat={() => onOpenChat(candidate.chatId)}
+                  />
+                );
+              })}
+            </section>
           );
         })}
       </div>
@@ -418,8 +481,10 @@ function ChatView() {
     setScanAddingKey(key);
     setScanError("");
     try {
+      const kind = candidateKind(candidate);
       const note = [
         "Найдено сканированием чатов.",
+        `Тип: ${KIND_META[kind].label}`,
         candidate.product ? `Товар: ${candidate.product}` : "",
         candidate.quote ? `Фраза покупателя: «${candidate.quote}»` : "",
         candidate.reason ? `Почему: ${candidate.reason}` : "",
@@ -428,6 +493,7 @@ function ChatView() {
         name: candidate.buyerName,
         contact: "",
         chat_id: candidate.chatId,
+        kind,
         product_id: candidate.productId,
         desired: candidate.desired,
         note,

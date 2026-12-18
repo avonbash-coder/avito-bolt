@@ -53,7 +53,8 @@ export type Order = { id: string; external_id: string; buyer_name: string; item_
 // «Вернуть на склад» увеличивает остаток именно этого варианта. До миграции — undefined.
 export type ReturnRow = { id: string; order_ref: string; buyer_name: string; reason: string; amount: number; status: "received" | "processed"; variant_id?: string | null; created_at: string };
 export type ReviewRow = { id: string; buyer_name: string; order_ref: string; review_text: string; status: "draft" | "sent"; created_at: string };
-export type WaitlistRow = { id: string; name: string; contact: string; product_id: string | null; chat_id?: string | null; desired: string; note: string; status: "waiting" | "notified" | "done"; created_at: string };
+export type WaitlistKind = "waitlist" | "deferred" | "follow_up";
+export type WaitlistRow = { id: string; name: string; contact: string; product_id: string | null; chat_id?: string | null; kind?: WaitlistKind | null; desired: string; note: string; status: "waiting" | "notified" | "done"; created_at: string };
 // type: 'arrival' — приход, 'audit' — ревизия, 'sale' — продажа по завершённому
 // заказу (авто-списание, diff = -1), 'writeoff' — списание брака/порчи
 // (зарезервировано, вставок пока нет).

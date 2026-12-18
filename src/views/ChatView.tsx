@@ -303,6 +303,7 @@ function ChatView() {
   const [scanAddingKey, setScanAddingKey] = useState<string | null>(null);
   const [hideDrafts, setHideDrafts] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   // Диалоги + последние сообщения по каждому чату (реальные данные из базы).
   const refresh = useCallback(async () => {
@@ -400,6 +401,14 @@ function ChatView() {
   }, [activeId]);
 
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, hideDrafts]);
+
+  // Поле ввода растёт под текст, как в Авито, и не обрезает длинную строку.
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+  }, [input, activeId]);
 
   const openChat = useCallback((id: string) => {
     setActiveId(id);
@@ -853,6 +862,10 @@ function ChatView() {
   }
 
   // ============ Открытый диалог: на всю ширину ============
+  const currentProduct = current.product_id ? products.find((p) => p.id === current.product_id) : undefined;
+  const headerTitle = current.item_title || currentProduct?.name || "";
+  const headerPrice = current.price ?? currentProduct?.base_price ?? null;
+  const headerImage = current.item_image_url || null;
   return (
     <div
       className="fixed inset-0 z-50 mx-auto flex w-full max-w-md flex-col bg-black"
@@ -866,8 +879,11 @@ function ChatView() {
         <div className="w-9 h-9 rounded-full bg-[#2C2C2E] flex items-center justify-center text-sm font-semibold text-[#8E8E93] shrink-0">
           {current.buyer_name.trim().charAt(0).toUpperCase() || "?"}
         </div>
-        <input defaultValue={current.buyer_name} onBlur={(e) => void renameChat(current, e.target.value)}
-          className="flex-1 min-w-0 font-semibold text-white bg-transparent outline-none border-b border-transparent focus:border-[#A855F7]" />
+        <div className="flex-1 min-w-0">
+          <input key={current.id} defaultValue={current.buyer_name} onBlur={(e) => void renameChat(current, e.target.value)}
+            className="w-full font-semibold text-white bg-transparent outline-none border-b border-transparent focus:border-[#A855F7]" />
+          <p className="text-[11px] text-[#8E8E93]">{current.buyer_online ? "В сети" : "Покупатель"}</p>
+        </div>
         <select value={current.status} onChange={(e) => void changeStatus(current, e.target.value)} className="field w-auto text-xs" title="Статус диалога">
           <option value="active">Активный</option>
           <option value="lead">Лид</option>
@@ -877,6 +893,20 @@ function ChatView() {
           <Trash2 className="w-4 h-4" />
         </button>
       </div>
+
+      {(headerTitle || headerPrice != null) && (
+        <div className="flex items-center gap-3 px-3 py-2 border-b border-[#2C2C2E] shrink-0">
+          {headerImage ? (
+            <img src={headerImage} alt="" className="w-10 h-10 rounded-lg object-cover shrink-0" />
+          ) : (
+            <div className="w-10 h-10 rounded-lg bg-[#2C2C2E] shrink-0" />
+          )}
+          <div className="min-w-0">
+            {headerTitle && <p className="text-sm text-white truncate">{headerTitle}</p>}
+            {headerPrice != null && <p className="text-xs text-[#8E8E93]">{Number(headerPrice).toLocaleString("ru-RU")} ₽</p>}
+          </div>
+        </div>
+      )}
 
       <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 space-y-2">
         {draftCount > 0 && (
@@ -973,9 +1003,12 @@ function ChatView() {
             Автопилот {autopilot === null ? "…" : autopilot ? "вкл" : "выкл"}
           </button>
         </div>
-        <div className="pt-2 flex items-center gap-2">
-          <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void send(); }}
-            placeholder={mode === "seller" ? "Ваш ответ покупателю…" : "Сообщение от покупателя (тест)…"} className="field rounded-full bg-[#242426] border-none" />
+        <div className="pt-2 flex items-end gap-2">
+          <textarea ref={inputRef} value={input} rows={1}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void send(); } }}
+            placeholder={mode === "seller" ? "Ваш ответ покупателю…" : "Сообщение от покупателя (тест)…"}
+            className="field flex-1 rounded-2xl bg-[#242426] border-none resize-none max-h-32 min-h-[44px] leading-5" />
           <button onClick={() => void send()} disabled={sending || !input.trim()} title="Отправить" aria-label="Отправить"
             className="w-11 h-11 shrink-0 rounded-full bg-[#A855F7] text-white flex items-center justify-center disabled:opacity-40">
             {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}

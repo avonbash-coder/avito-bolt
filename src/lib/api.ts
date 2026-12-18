@@ -47,7 +47,7 @@ async function callFn<T>(name: string, body: unknown): Promise<T> {
   return data as T;
 }
 
-export function sendChatMessage(chatId: string, message: string) { return callFn<ChatReplyResult>("ai-chat", { chatId, message }); }
+export function sendChatMessage(chatId: string, message: string, test = false) { return callFn<ChatReplyResult>("ai-chat", { chatId, message, ...(test ? { test: true } : {}) }); }
 /** Обучение ИИ из чата: пара «вопрос покупателя — ручной ответ продавца» пишется
  *  в knowledge_items ТОЛЬКО через Edge-функцию ai-tools (X-App-Secret);
  *  product_id берётся из чата на сервере, не из браузера. */
@@ -80,6 +80,7 @@ export function generateListing(productId: string, variantIds?: string[]) { retu
 export type AvitoSyncResult = {
   importedChats: number;
   importedMessages: number;
+  skippedMessagesNoId?: number;
   skippedServiceChats?: number;
   aiReplies?: number;
   aiErrors?: number;
@@ -126,10 +127,10 @@ export function avitoApi<T = unknown>(action: string, payload: Record<string, un
  * status 'sent') с дедупликацией и гасит needs_attention. При ошибке
  * текст в поле ввода НЕ теряется — ChatView восстанавливает его.
  */
-export async function sendSellerMessage(chatId: string, message: string) {
-  const response = await callFn<{ data?: { sent: boolean; local?: boolean; avitoMessageId?: string | null; messageId?: string | null; duplicate?: boolean } }>(
+export async function sendSellerMessage(chatId: string, message: string, draftMessageId?: string) {
+  const response = await callFn<{ data?: { sent: boolean; local?: boolean; avitoMessageId?: string | null; messageId?: string | null; duplicate?: boolean; pending?: boolean; needsSync?: boolean } }>(
     "avito-api",
-    { action: "sendMessage", chatId, text: message },
+    { action: "sendMessage", chatId, text: message, ...(draftMessageId ? { draftMessageId } : {}) },
   );
   // avito-api отвечает { data: { sent: true, ... } }; без разворота UI
   // показывал «не ушло», хотя сообщение уже было в Авито.

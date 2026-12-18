@@ -405,6 +405,7 @@ function ChatView() {
     setActiveId(id);
     setMessages([]);
     const chat = chatsRef.current.find((item) => item.id === id);
+    if (chat?.avito_chat_id) setMode("seller");
     if (chat?.avito_chat_id && !syncedChatsRef.current.has(id)) {
       syncedChatsRef.current.add(id);
       void syncAvito(chat.avito_chat_id)
@@ -550,12 +551,14 @@ function ChatView() {
         setMessages(await loadMessages(activeId));
         await refresh();
         if (lastBuyer) setTeachPair({ question: lastBuyer, answer: text });
-        if (!result.sent && !result.local) {
+        if (result.pending) {
+          setError("Сообщение уже отправляется. Дождитесь результата.");
+        } else if (!result.sent && !result.local) {
           setError("Сообщение записано в базу, но в Авито не ушло (нет привязки чата). Проверьте чат в Авито.");
         }
       } else {
         try {
-          const result = await sendChatMessage(activeId, text);
+          const result = await sendChatMessage(activeId, text, true);
           if (result.escalated) {
             setEscalatedNow(true);
             playEscalationSound();
@@ -944,8 +947,9 @@ function ChatView() {
           className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "seller" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
           Я отвечаю
         </button>
-        <button type="button" onClick={() => setMode("buyer")}
-          className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "buyer" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
+        <button type="button" onClick={() => setMode("buyer")} disabled={!!current?.avito_chat_id}
+          title={current?.avito_chat_id ? "Тест недоступен для чата Авито. Создайте локальный чат без привязки." : "Тестовое сообщение от покупателя"}
+          className={`px-3.5 py-1.5 rounded-full text-xs transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${mode === "buyer" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
           Покупатель (тест)
         </button>
         <button type="button" onClick={() => void toggleAutopilot()}

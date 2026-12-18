@@ -76,51 +76,37 @@ $$;
 
 CREATE OR REPLACE FUNCTION public.rpc_cleanup_old_chats(p_days integer DEFAULT 90)
 RETURNS integer
-LANGUAGE plpgsql
+LANGUAGE sql
 SECURITY DEFINER
 SET search_path = public
 AS $$
-DECLARE
-  v_ids uuid[];
-  v_deleted integer := 0;
-BEGIN
-  IF p_days IS NULL OR p_days < 1 THEN
-    RAISE EXCEPTION 'p_days must be >= 1';
-  END IF;
-
-  SELECT coalesce(array_agg(id), '{}') INTO v_ids
-  FROM public.chats
-  WHERE avito_chat_id IS NOT NULL
-    AND coalesce(last_message_at, updated_at, created_at) < now() - make_interval(days => p_days)
-    AND status <> 'lead'
-    AND needs_attention = false;
-
-  IF cardinality(v_ids) = 0 THEN
-    RETURN 0;
-  END IF;
-
-  -- Лиды удаляем отдельным запросом до чатов: у leads.chat_id стоит
-  -- ON DELETE SET NULL, поэтому каскад чата не удалил бы их сам.
-  DELETE FROM public.leads WHERE chat_id = ANY(v_ids);
-  DELETE FROM public.chats WHERE id = ANY(v_ids);
-  GET DIAGNOSTICS v_deleted = ROW_COUNT;
-  RETURN v_deleted;
-END;
+  WITH deleted_chats AS (
+    DELETE FROM public.chats
+    WHERE avito_chat_id IS NOT NULL
+      AND coalesce(last_message_at, updated_at, created_at) < now() - make_interval(days => greatest(p_days, 1))
+      AND status <> 'lead'
+      AND needs_attention = false
+    RETURNING id
+  ),
+  deleted_leads AS (
+    DELETE FROM public.leads
+    WHERE chat_id IN (SELECT id FROM deleted_chats)
+  )
+  SELECT count(*)::integer FROM deleted_chats;
 $$;
 
 CREATE OR REPLACE FUNCTION public.rpc_restore_chat(p_avito_chat_id text)
 RETURNS boolean
-LANGUAGE plpgsql
+LANGUAGE sql
 SECURITY DEFINER
 SET search_path = public
 AS $$
-DECLARE
-  v_deleted integer;
-BEGIN
-  DELETE FROM public.ignored_chats WHERE avito_chat_id = p_avito_chat_id;
-  GET DIAGNOSTICS v_deleted = ROW_COUNT;
-  RETURN v_deleted > 0;
-END;
+  WITH deleted AS (
+    DELETE FROM public.ignored_chats
+    WHERE avito_chat_id = p_avito_chat_id
+    RETURNING 1
+  )
+  SELECT EXISTS (SELECT 1 FROM deleted);
 $$;
 
 -- Supabase выдаёт EXECUTE на новые функции ролям anon/authenticated по
@@ -137,7 +123,14 @@ GRANT EXECUTE ON FUNCTION public.rpc_restore_chat(text) TO service_role;
 
 -- Тот же разрыв был в 20261218180000_sync_leases.sql: блокировка синка тоже
 -- должна быть доступна только service_role.
-REVOKE ALL ON FUNCTION public.rpc_sync_lease_acquire(text, text, text, integer) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.rpc_sync_lease_release(text, text, text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.rpc_sync_lease_acquire(text, text, text, integer) TO service_role;
-GRANT EXECUTE ON FUNCTION public.rpc_sync_lease_release(text, text, text) TO service_role;
+DO $$
+BEGIN
+  IF to_regprocedure('public.rpc_sync_lease_acquire(text,text,text,integer)') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.rpc_sync_lease_acquire(text, text, text, integer) FROM PUBLIC, anon, authenticated';
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.rpc_sync_lease_acquire(text, text, text, integer) TO service_role';
+  END IF;
+  IF to_regprocedure('public.rpc_sync_lease_release(text,text,text)') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.rpc_sync_lease_release(text, text, text) FROM PUBLIC, anon, authenticated';
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.rpc_sync_lease_release(text, text, text) TO service_role';
+  END IF;
+END $$;

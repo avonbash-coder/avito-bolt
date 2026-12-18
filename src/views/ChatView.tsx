@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, CheckCheck, ChevronLeft, Loader2, MoreVertical, Package, Plus, RefreshCw, ScanSearch, Search, Send, Sparkles, StickyNote, Trash2, X } from "lucide-react";
+import { AlertTriangle, Check, CheckCheck, ChevronDown, ChevronLeft, Loader2, MoreVertical, Package, Plus, RefreshCw, ScanSearch, Search, Send, Sparkles, StickyNote, Trash2, X } from "lucide-react";
 import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate, type WaitlistKind } from "@/lib/db";
 import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT, scanWaitlist, deleteChat as deleteChatRequest, type WaitlistCandidate } from "@/lib/api";
 import { playEscalationSound, playNotificationSound } from "@/lib/sound";
@@ -871,20 +871,20 @@ function ChatView() {
       className="fixed inset-0 z-50 mx-auto flex w-full max-w-md flex-col bg-black"
       style={{ paddingTop: "var(--safe-top)", paddingBottom: "var(--safe-bottom)" }}
     >
-      <div className="flex items-center gap-2 px-3 pt-2 pb-2 border-b border-[#2C2C2E] shrink-0">
+      <div className="flex items-center gap-2 px-3 pt-2 pb-1 shrink-0">
         <button onClick={backToList} aria-label="Назад" title="Назад"
           className="w-9 h-9 rounded-full flex items-center justify-center text-white hover:bg-[#2C2C2E] shrink-0">
           <ChevronLeft className="w-5 h-5" />
         </button>
-        <div className="w-9 h-9 rounded-full bg-[#2C2C2E] flex items-center justify-center text-sm font-semibold text-[#8E8E93] shrink-0">
-          {current.buyer_name.trim().charAt(0).toUpperCase() || "?"}
-        </div>
         <div className="flex-1 min-w-0">
-          <input key={current.id} defaultValue={current.buyer_name} onBlur={(e) => void renameChat(current, e.target.value)}
-            className="w-full font-semibold text-white bg-transparent outline-none border-b border-transparent focus:border-[#A855F7]" />
-          <p className="text-[11px] text-[#8E8E93]">{current.buyer_online ? "В сети" : "Покупатель"}</p>
+          <div className="flex items-center gap-1 min-w-0">
+            <input key={current.id} defaultValue={current.buyer_name} onBlur={(e) => void renameChat(current, e.target.value)}
+              className="min-w-0 flex-1 text-lg font-bold text-white bg-transparent outline-none border-b border-transparent focus:border-[#A855F7]" />
+            <ChevronDown className="w-4 h-4 text-[#8E8E93] shrink-0" />
+          </div>
+          <p className="text-xs text-[#8E8E93]">{current.buyer_online ? "В сети" : "Покупатель"}</p>
         </div>
-        <select value={current.status} onChange={(e) => void changeStatus(current, e.target.value)} className="field w-auto text-xs" title="Статус диалога">
+        <select value={current.status} onChange={(e) => void changeStatus(current, e.target.value)} className="field w-auto text-[11px] px-2 py-1" title="Статус диалога">
           <option value="active">Активный</option>
           <option value="lead">Лид</option>
           <option value="closed">Закрыт</option>
@@ -895,15 +895,15 @@ function ChatView() {
       </div>
 
       {(headerTitle || headerPrice != null) && (
-        <div className="flex items-center gap-3 px-3 py-2 border-b border-[#2C2C2E] shrink-0">
+        <div className="mx-3 my-2 flex items-center gap-3 rounded-xl bg-[#1C1C1E] p-2.5 shrink-0">
           {headerImage ? (
-            <img src={headerImage} alt="" className="w-10 h-10 rounded-lg object-cover shrink-0" />
+            <img src={headerImage} alt="" className="w-12 h-12 rounded-lg object-cover shrink-0" />
           ) : (
-            <div className="w-10 h-10 rounded-lg bg-[#2C2C2E] shrink-0" />
+            <div className="w-12 h-12 rounded-lg bg-[#2C2C2E] shrink-0" />
           )}
           <div className="min-w-0">
-            {headerTitle && <p className="text-sm text-white truncate">{headerTitle}</p>}
-            {headerPrice != null && <p className="text-xs text-[#8E8E93]">{Number(headerPrice).toLocaleString("ru-RU")} ₽</p>}
+            {headerTitle && <p className="text-sm text-white line-clamp-2">{headerTitle}</p>}
+            {headerPrice != null && <p className="text-[13px] text-[#8E8E93] mt-0.5">{Number(headerPrice).toLocaleString("ru-RU")} ₽</p>}
           </div>
         </div>
       )}

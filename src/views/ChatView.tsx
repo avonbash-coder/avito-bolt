@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCheck, ChevronDown, ChevronLeft, Loader2, MoreVertical, Package, Plus, RefreshCw, ScanSearch, Search, Send, Sparkles, StickyNote, Trash2, X } from "lucide-react";
 import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate, type WaitlistKind } from "@/lib/db";
 import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT, scanWaitlist, deleteChat as deleteChatRequest, purgeChat as purgeChatRequest, restoreTrashedChat as restoreTrashedChatRequest, type WaitlistCandidate } from "@/lib/api";
-import { playEscalationSound, playNotificationSound } from "@/lib/sound";
+import { playEscalationSound, playNotificationSound, vibrateNotification } from "@/lib/sound";
 import { registerBackHandler } from "@/lib/back";
 import { OPEN_CHAT_EVENT, takePendingChat } from "@/lib/nav";
 import { Button } from "@/components/ui";
@@ -304,6 +304,7 @@ function ChatView() {
   const [scanAdded, setScanAdded] = useState<Set<string>>(new Set());
   const [scanAddingKey, setScanAddingKey] = useState<string | null>(null);
   const [hideDrafts, setHideDrafts] = useState(false);
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -397,9 +398,20 @@ function ChatView() {
       if (item.role === "buyer") {
         void supabase.from("chats").update({ needs_attention: true }).eq("id", activeId);
         playNotificationSound();
+        vibrateNotification();
       }
     }).subscribe();
     return () => { supabase.removeChannel(channel); };
+  }, [activeId]);
+
+  useEffect(() => {
+    if (!activeId) return;
+    const beat = () => {
+      void supabase.from("chats").update({ seller_active_at: new Date().toISOString() }).eq("id", activeId);
+    };
+    beat();
+    const timer = window.setInterval(beat, 30_000);
+    return () => window.clearInterval(timer);
   }, [activeId]);
 
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, hideDrafts]);
@@ -570,7 +582,8 @@ function ChatView() {
     setTeachDone("");
     try {
       if (mode === "seller") {
-        const result = await sendSellerMessage(activeId, text);
+        const result = await sendSellerMessage(activeId, text, editingDraftId ?? undefined);
+        setEditingDraftId(null);
         const lastBuyer = messages.filter((m) => m.role === "buyer").slice(-1)[0]?.text ?? "";
         setMessages(await loadMessages(activeId));
         await refresh();
@@ -586,6 +599,7 @@ function ChatView() {
           if (result.escalated) {
             setEscalatedNow(true);
             playEscalationSound();
+            vibrateNotification();
           }
           if (result.sendError) setError(result.sendError);
           setMessages(await loadMessages(activeId));
@@ -732,7 +746,8 @@ function ChatView() {
   );
   const isStaleDraft = (message: Message) =>
     message.status === "draft" && lastSentAt > 0 && (Date.parse(message.created_at) || 0) < lastSentAt;
-  const draftCount = dedupedMessages.filter((message) => message.status === "draft" && !isStaleDraft(message)).length;
+  const visibleDrafts = dedupedMessages.filter((message) => message.status === "draft" && !isStaleDraft(message));
+  const draftCount = visibleDrafts.length;
   const visibleMessages = dedupedMessages.filter((message) =>
     !isStaleDraft(message) && (!hideDrafts || message.status !== "draft")
   );
@@ -973,9 +988,23 @@ function ChatView() {
         {draftCount > 0 && (
           <div className="flex items-center justify-between gap-2 px-1 pb-1 text-[11px] text-[#8E8E93]">
             <span>Черновики ИИ: {draftCount}. Покупателю не отправлены.</span>
-            <button onClick={() => setHideDrafts((value) => !value)} className="text-[#A855F7] shrink-0">
-              {hideDrafts ? "Показать" : "Скрыть"}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                onClick={() => {
+                  const draft = visibleDrafts[0];
+                  if (!draft) return;
+                  setInput(draft.text);
+                  setEditingDraftId(draft.id);
+                  inputRef.current?.focus();
+                }}
+                className="text-[#A855F7]"
+              >
+                Редактировать
+              </button>
+              <button onClick={() => setHideDrafts((value) => !value)} className="text-[#A855F7]">
+                {hideDrafts ? "Показать" : "Скрыть"}
+              </button>
+            </div>
           </div>
         )}
         {visibleMessages.map((message) => (
@@ -1036,7 +1065,7 @@ function ChatView() {
         {templates.length > 0 && (
           <div className="px-1 pt-2 pb-1 flex gap-2 overflow-x-auto">
             {templates.map((template) => (
-              <button key={template.id} onClick={() => setInput(template.body)}
+              <button key={template.id} onClick={() => { setInput(template.body); setEditingDraftId(null); }}
                 className="whitespace-nowrap text-xs px-3 py-1.5 rounded-full bg-[#2C2C2E] text-white hover:bg-[#3A3A3C]">
                 {template.title}
               </button>

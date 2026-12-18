@@ -2,8 +2,9 @@
  * _shared/cors.ts — CORS для Edge-функций (единый модуль всех 8 функций).
  *
  * Разрешённые origins:
- *   1. Мобильное приложение (Capacitor WebView): https://localhost (Android)
- *      и capacitor://localhost (iOS) — разрешены ВСЕГДА, без настройки.
+ *   1. Мобильное приложение (Capacitor WebView): https://localhost (Android),
+ *      http://localhost (старые Android-сборки) и capacitor://localhost (iOS)
+ *      — разрешены ВСЕГДА, без настройки.
  *      Это собственное приложение; данные защищены проверкой X-App-Secret
  *      внутри функции, а не CORS.
  *   2. SITE_ORIGIN из Supabase Secrets (адрес боевого сайта), если задан.
@@ -32,10 +33,11 @@ export const ALLOWED_DEV_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5
 
 /**
  * Origins мобильного приложения (Capacitor WebView).
- * Android: схема https, хост localhost (по умолчанию в Capacitor 5+).
+ * Android: схема https, хост localhost (по умолчанию в Capacitor 5+);
+ * старые сборки могут отдавать http://localhost.
  * iOS: capacitor://localhost.
  */
-export const ALLOWED_APP_ORIGINS = ["https://localhost", "capacitor://localhost"];
+export const ALLOWED_APP_ORIGINS = ["https://localhost", "http://localhost", "capacitor://localhost"];
 
 /** CORS-заголовки для ответа этому origin (allowOrigin — конкретный origin или «*»). */
 function corsHeadersFor(allowOrigin: string): Record<string, string> {

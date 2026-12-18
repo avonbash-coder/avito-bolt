@@ -9,8 +9,12 @@
     --safe-top: max(env(safe-area-inset-top, 0px), 28px);
     --safe-bottom: max(env(safe-area-inset-bottom, 0px), 24px);
   }
+  html {
+    color-scheme: dark;
+  }
   body {
     @apply bg-black text-white;
+    overscroll-behavior-y: none;
   }
 }
 

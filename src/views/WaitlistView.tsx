@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { BellRing, Plus, Trash2 } from "lucide-react";
-import { supabase, type Product, type WaitlistRow } from "@/lib/db";
+import { supabase, type Product, type WaitlistKind, type WaitlistRow } from "@/lib/db";
 import { requestOpenChat } from "@/lib/nav";
 import { Button, Card, EmptyState, Loading, PageHeader } from "@/components/ui";
+
+const KIND_META: Record<WaitlistKind, { label: string; badge: string }> = {
+  waitlist: { label: "Лист ожидания", badge: "bg-[#2A1B3D] text-[#C084FC]" },
+  deferred: { label: "Отложенная покупка", badge: "bg-[#1C2A3D] text-[#64B5F6]" },
+  follow_up: { label: "Follow-up", badge: "bg-[#2C2C2E] text-[#8E8E93]" },
+};
 
 function WaitlistView() {
   const [rows, setRows] = useState<WaitlistRow[]>([]);
@@ -46,7 +52,7 @@ function WaitlistView() {
     <div className="space-y-6">
       <PageHeader
         title="Лист ожидания"
-        subtitle="Покупатели, которым не хватило размера или расцветки. Когда товар появится, вы сможете связаться с ними."
+        subtitle="Лист ожидания, отложенные покупки и follow-up. Когда товар появится или покупатель будет готов, вы сможете связаться с ним."
         actions={<Button variant="primary" onClick={() => setForm(!form)}><Plus className="w-4 h-4 inline mr-2" />Добавить клиента</Button>}
       />
 
@@ -68,6 +74,8 @@ function WaitlistView() {
         <div className="grid gap-3">
           {rows.map((row) => {
             const product = products.find((p) => p.id === row.product_id);
+            const kind = row.kind && KIND_META[row.kind] ? row.kind : "waitlist";
+            const kindMeta = KIND_META[kind];
             return (
               <Card key={row.id} className="p-4">
                 <div className="flex items-start gap-3">
@@ -76,6 +84,7 @@ function WaitlistView() {
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <p className="font-medium text-white truncate">{row.name}</p>
+                        <span className={`inline-flex text-[10px] px-2 py-0.5 rounded-full ${kindMeta.badge}`}>{kindMeta.label}</span>
                         {product && <p className="text-xs text-[#8E8E93] truncate">{product.name}</p>}
                       </div>
                       <select value={row.status} onChange={(e) => void updateStatus(row, e.target.value)} className="field w-auto text-xs shrink-0">

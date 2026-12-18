@@ -1,4 +1,4 @@
-import type { AiKeyRecord, AiKeyStatus, Chat, Message, Settings } from "./db";
+import type { AiKeyRecord, AiKeyStatus, Chat, Message, Settings, WaitlistKind } from "./db";
 import { supabase } from "./db";
 
 const FN_BASE = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1`;
@@ -151,6 +151,7 @@ export type WaitlistCandidate = {
   desired: string;
   quote: string;
   reason: string;
+  kind: WaitlistKind;
   confidence: number;
   avitoChatId: string | null;
   alreadyExists: boolean;

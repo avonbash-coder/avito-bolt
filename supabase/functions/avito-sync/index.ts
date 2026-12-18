@@ -335,7 +335,11 @@ function buildMetadata(chat: AvitoChat, sellerId: number, buyer: BuyerInfo, mess
   // Время последнего сообщения берём у любого реального сообщения, включая
   // фото/товар/ссылку: иначе чат с картинкой в конце выглядел старым.
   const lastForList = actualLast && !isSystemMessage(actualLast, participantIds) ? actualLast : realLast;
-  const lastMessageAt = avitoCreatedToIso(lastForList?.created) ?? null;
+  // Без сообщений берём время активности чата из Авито. Иначе last_message_at
+  // остаётся null, и список сортируется по updated_at — времени импорта.
+  const activityMs = chatActivityMs(chat);
+  const lastMessageAt = avitoCreatedToIso(lastForList?.created)
+    ?? (activityMs != null ? new Date(activityMs).toISOString() : null);
   const lastMessageRead = !isSystemMessage(actualLast, participantIds)
     && actualLast?.direction === "out"
     && typeof actualLast.read === "number"
@@ -1003,6 +1007,9 @@ Deno.serve(async (req: Request) => {
           last_message_at: metadata.lastMessageAt,
           unread_count: metadata.unreadCount,
           last_message_read: metadata.lastMessageRead,
+        } : metadata.lastMessageAt ? {
+          // Сообщения не загружались, но время активности Авито известно.
+          last_message_at: metadata.lastMessageAt,
         } : {}),
         ...(needsAttention !== null ? { needs_attention: needsAttention } : {}),
       }).eq("id", chatRow.id);

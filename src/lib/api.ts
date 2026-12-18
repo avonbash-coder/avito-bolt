@@ -269,12 +269,15 @@ export async function loadChats(): Promise<Chat[]> {
     .from("chats")
     .select("*")
     .order("last_message_at", { ascending: false, nullsFirst: false })
-    .order("updated_at", { ascending: false })
+    .order("created_at", { ascending: false })
     .limit(500);
   if (error) throw error;
+  // updated_at — время синка, а не активность чата. Сортируем только по
+  // последней активности Авито; чаты без времени уходят в конец.
   return (data ?? []).slice().sort((a, b) => {
-    const at = Date.parse(a.last_message_at ?? a.updated_at ?? "") || 0;
-    const bt = Date.parse(b.last_message_at ?? b.updated_at ?? "") || 0;
-    return bt - at;
+    const at = Date.parse(a.last_message_at ?? "") || 0;
+    const bt = Date.parse(b.last_message_at ?? "") || 0;
+    if (bt !== at) return bt - at;
+    return (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0);
   });
 }

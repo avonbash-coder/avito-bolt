@@ -781,8 +781,8 @@ function ChatView() {
             const lastText = storedPreview || last?.text || "Нет сообщений";
             const time = formatTime(
               storedPreview
-                ? chat.last_message_at ?? last?.at ?? chat.updated_at
-                : last?.at ?? chat.last_message_at ?? chat.updated_at,
+                ? chat.last_message_at ?? last?.at
+                : last?.at ?? chat.last_message_at,
             );
             const isOut = last?.role === "assistant" || last?.role === "seller";
             const unread = Boolean(chat.needs_attention) || (chat.unread_count ?? 0) > 0;

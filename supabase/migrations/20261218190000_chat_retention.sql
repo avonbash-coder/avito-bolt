@@ -81,27 +81,29 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_deleted integer;
+  v_ids uuid[];
+  v_deleted integer := 0;
 BEGIN
   IF p_days IS NULL OR p_days < 1 THEN
     RAISE EXCEPTION 'p_days must be >= 1';
   END IF;
 
-  WITH deleted_chats AS (
-    DELETE FROM public.chats
-    WHERE avito_chat_id IS NOT NULL
-      AND coalesce(last_message_at, updated_at, created_at) < now() - make_interval(days => p_days)
-      AND status <> 'lead'
-      AND needs_attention = false
-    RETURNING id
-  ),
-  deleted_leads AS (
-    DELETE FROM public.leads
-    WHERE chat_id IN (SELECT id FROM deleted_chats)
-    RETURNING id
-  )
-  SELECT count(*) INTO v_deleted FROM deleted_chats;
+  SELECT coalesce(array_agg(id), '{}') INTO v_ids
+  FROM public.chats
+  WHERE avito_chat_id IS NOT NULL
+    AND coalesce(last_message_at, updated_at, created_at) < now() - make_interval(days => p_days)
+    AND status <> 'lead'
+    AND needs_attention = false;
 
+  IF cardinality(v_ids) = 0 THEN
+    RETURN 0;
+  END IF;
+
+  -- Лиды удаляем отдельным запросом до чатов: у leads.chat_id стоит
+  -- ON DELETE SET NULL, поэтому каскад чата не удалил бы их сам.
+  DELETE FROM public.leads WHERE chat_id = ANY(v_ids);
+  DELETE FROM public.chats WHERE id = ANY(v_ids);
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
   RETURN v_deleted;
 END;
 $$;
@@ -121,9 +123,21 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.rpc_delete_chat(uuid) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.rpc_cleanup_old_chats(integer) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.rpc_restore_chat(text) FROM PUBLIC;
+-- Supabase выдаёт EXECUTE на новые функции ролям anon/authenticated по
+-- умолчанию. Для SECURITY DEFINER этого мало: REVOKE FROM PUBLIC их не
+-- отзывает, и любой с публичным anon-ключом смог бы удалять чаты через
+-- PostgREST. Поэтому явно отзываем у anon и authenticated.
+REVOKE ALL ON FUNCTION public.rpc_delete_chat(uuid) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.rpc_cleanup_old_chats(integer) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.rpc_restore_chat(text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.rpc_block_ignored_chat() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.rpc_delete_chat(uuid) TO service_role;
 GRANT EXECUTE ON FUNCTION public.rpc_cleanup_old_chats(integer) TO service_role;
 GRANT EXECUTE ON FUNCTION public.rpc_restore_chat(text) TO service_role;
+
+-- Тот же разрыв был в 20261218180000_sync_leases.sql: блокировка синка тоже
+-- должна быть доступна только service_role.
+REVOKE ALL ON FUNCTION public.rpc_sync_lease_acquire(text, text, text, integer) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.rpc_sync_lease_release(text, text, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.rpc_sync_lease_acquire(text, text, text, integer) TO service_role;
+GRANT EXECUTE ON FUNCTION public.rpc_sync_lease_release(text, text, text) TO service_role;

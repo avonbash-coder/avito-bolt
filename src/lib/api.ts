@@ -150,9 +150,9 @@ export type WaitlistCandidate = {
   productId: string | null;
   desired: string;
   quote: string;
+  reason: string;
   confidence: number;
   avitoChatId: string | null;
-  contact: string;
   alreadyExists: boolean;
 };
 

@@ -4,6 +4,7 @@ import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type Re
 import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT, scanWaitlist, type WaitlistCandidate } from "@/lib/api";
 import { playEscalationSound, playNotificationSound } from "@/lib/sound";
 import { registerBackHandler } from "@/lib/back";
+import { OPEN_CHAT_EVENT, takePendingChat } from "@/lib/nav";
 import { Button } from "@/components/ui";
 
 const ESCALATION_WORDS = ["брак", "жалоб", "возврат", "скидк", "дешевле", "торг"];
@@ -79,7 +80,7 @@ function scanCandidateKey(candidate: WaitlistCandidate): string {
 
 function ScanWaitlistSheet({
   open, days, onDays, scanning, error, candidates, meta, added, addingKey,
-  onScan, onAdd, onSkip, onClose,
+  onScan, onAdd, onSkip, onOpenChat, onClose,
 }: {
   open: boolean;
   days: 7 | 30;
@@ -93,6 +94,7 @@ function ScanWaitlistSheet({
   onScan: () => void;
   onAdd: (candidate: WaitlistCandidate) => void;
   onSkip: (candidate: WaitlistCandidate) => void;
+  onOpenChat: (chatId: string) => void;
   onClose: () => void;
 }) {
   if (!open) return null;
@@ -171,6 +173,9 @@ function ScanWaitlistSheet({
                   <p className="text-xs text-white/90 mt-1 whitespace-pre-wrap">«{candidate.quote}»</p>
                 </div>
               )}
+              {candidate.reason && (
+                <p className="text-xs text-[#C084FC]"><span className="text-[#8E8E93]">Почему:</span> {candidate.reason}</p>
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 {candidate.alreadyExists ? (
                   <span className="px-4 py-2 rounded-full text-sm bg-[#0F2B1D] text-[#00D26A]">Уже в листе</span>
@@ -186,11 +191,11 @@ function ScanWaitlistSheet({
                 {!candidate.alreadyExists && !isAdded && (
                   <Button variant="secondary" onClick={() => onSkip(candidate)}>Пропустить</Button>
                 )}
-                {candidate.contact && (
-                  <a href={candidate.contact} target="_blank" rel="noreferrer"
+                {candidate.chatId && (
+                  <button type="button" onClick={() => onOpenChat(candidate.chatId)}
                     className="text-xs text-[#A855F7] underline px-1 py-2">
-                    Открыть мессенджер Авито
-                  </a>
+                    Открыть чат в приложении
+                  </button>
                 )}
               </div>
             </div>
@@ -329,7 +334,7 @@ function ChatView() {
 
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, hideDrafts]);
 
-  function openChat(id: string) {
+  const openChat = useCallback((id: string) => {
     setActiveId(id);
     setMessages([]);
     setInput("");
@@ -339,7 +344,18 @@ function ChatView() {
     setTeachDone("");
     setEscalatedNow(false);
     setHideDrafts(false);
-  }
+  }, []);
+
+  // Переход из «Листа ожидания»: App переключает вкладку, ChatView забирает chatId.
+  useEffect(() => {
+    const openPending = () => {
+      const id = takePendingChat();
+      if (id) openChat(id);
+    };
+    openPending();
+    window.addEventListener(OPEN_CHAT_EVENT, openPending);
+    return () => window.removeEventListener(OPEN_CHAT_EVENT, openPending);
+  }, [openChat]);
 
   const backToList = useCallback(() => {
     setActiveId(null);
@@ -406,10 +422,12 @@ function ChatView() {
         "Найдено сканированием чатов.",
         candidate.product ? `Товар: ${candidate.product}` : "",
         candidate.quote ? `Фраза покупателя: «${candidate.quote}»` : "",
+        candidate.reason ? `Почему: ${candidate.reason}` : "",
       ].filter(Boolean).join("\n");
       const { error: insertError } = await supabase.from("waitlist").insert({
         name: candidate.buyerName,
-        contact: candidate.contact || null,
+        contact: "",
+        chat_id: candidate.chatId,
         product_id: candidate.productId,
         desired: candidate.desired,
         note,
@@ -714,6 +732,7 @@ function ChatView() {
           onScan={() => void runScan()}
           onAdd={(candidate) => void addScanCandidate(candidate)}
           onSkip={skipScanCandidate}
+          onOpenChat={(chatId) => { setScanOpen(false); openChat(chatId); }}
           onClose={() => setScanOpen(false)}
         />
       </div>

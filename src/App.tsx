@@ -241,16 +241,18 @@ function HomeScreen({ onOpenChats, onOpen }: { onOpenChats: () => void; onOpen: 
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <Logo className="w-9 h-9" />
-          <h1 className="text-2xl font-semibold text-white">Стерлитамак</h1>
+          <h1 className="text-2xl font-semibold text-white">Avi-Helper</h1>
         </div>
         <div className="relative">
           <Bell className="w-6 h-6 text-white" />
           {unread > 0 && <span className="absolute -top-1 -right-1 bg-[#FF3B30] text-white text-[10px] w-4 h-4 rounded-full flex items-center justify-center">{unread}</span>}
         </div>
       </div>
-      <div className="relative">
-        <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#8E8E93]" />
-        <input placeholder="Поиск" className="field pl-9 rounded-xl bg-[#1C1C1E] border-none" />
+      <div className="home-search-sticky -mx-4 px-4 pb-3">
+        <div className="relative">
+          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#8E8E93]" />
+          <input placeholder="Поиск" className="field pl-9 rounded-xl bg-[#1C1C1E] border-none" />
+        </div>
       </div>
       <div className="grid grid-cols-2 gap-3">
         <div className="bg-[#1C1C1E] rounded-2xl p-4"><p className="text-xs text-[#8E8E93]">Заказы</p><p className="text-2xl font-semibold mt-1 text-white">{orders}</p></div>
@@ -541,6 +543,7 @@ function App() {
 
   return (
     <div className="min-h-screen bg-black text-white flex justify-center">
+      <div className="status-bar-fill" />
       <div className="w-full max-w-md flex flex-col min-h-screen relative">
         <main className={`flex-1 overflow-y-auto p-4 app-main${menuItem ? " app-main-with-header" : ""}`}>
           {menuItem ? (() => { const View = tabView(menuItem, () => openMenu("products")); return <View />; })()

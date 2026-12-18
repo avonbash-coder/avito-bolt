@@ -405,6 +405,7 @@ function ChatView() {
     setActiveId(id);
     setMessages([]);
     const chat = chatsRef.current.find((item) => item.id === id);
+    if (chat?.avito_chat_id) setMode("seller");
     if (chat?.avito_chat_id && !syncedChatsRef.current.has(id)) {
       syncedChatsRef.current.add(id);
       void syncAvito(chat.avito_chat_id)
@@ -550,12 +551,14 @@ function ChatView() {
         setMessages(await loadMessages(activeId));
         await refresh();
         if (lastBuyer) setTeachPair({ question: lastBuyer, answer: text });
-        if (!result.sent && !result.local) {
+        if (result.pending) {
+          setError("Сообщение уже отправляется. Дождитесь результата.");
+        } else if (!result.sent && !result.local) {
           setError("Сообщение записано в базу, но в Авито не ушло (нет привязки чата). Проверьте чат в Авито.");
         }
       } else {
         try {
-          const result = await sendChatMessage(activeId, text);
+          const result = await sendChatMessage(activeId, text, true);
           if (result.escalated) {
             setEscalatedNow(true);
             playEscalationSound();
@@ -643,8 +646,31 @@ function ChatView() {
   }
 
   const current = chats.find((chat) => chat.id === activeId) ?? null;
-  const draftCount = messages.filter((message) => message.status === "draft").length;
-  const visibleMessages = hideDrafts ? messages.filter((message) => message.status !== "draft") : messages;
+  // Старый импорт и повторная синхронизация могли оставить две копии одного
+  // сообщения: assistant/draft и seller/sent. Показываем только sent.
+  const dedupedMessages = (() => {
+    const byKey = new Map<string, Message>();
+    for (const message of messages) {
+      const key = `${message.role === "buyer" ? "in" : "out"}:${message.text.trim().toLowerCase()}:${message.created_at}`;
+      const previous = byKey.get(key);
+      if (!previous || (previous.status !== "sent" && message.status === "sent")) byKey.set(key, message);
+    }
+    return [...byKey.values()];
+  })();
+  // Если после черновика уже есть реальное отправленное сообщение, черновик
+  // устарел: продавец ответил вручную, возможно другим текстом.
+  const lastSentAt = dedupedMessages.reduce(
+    (latest, message) => message.role !== "buyer" && message.status === "sent"
+      ? Math.max(latest, Date.parse(message.created_at) || 0)
+      : latest,
+    0,
+  );
+  const isStaleDraft = (message: Message) =>
+    message.status === "draft" && lastSentAt > 0 && (Date.parse(message.created_at) || 0) < lastSentAt;
+  const draftCount = dedupedMessages.filter((message) => message.status === "draft" && !isStaleDraft(message)).length;
+  const visibleMessages = dedupedMessages.filter((message) =>
+    !isStaleDraft(message) && (!hideDrafts || message.status !== "draft")
+  );
 
   // Диалоги: без внутреннего чата ИИ, фильтр и поиск по имени/товару/сообщению.
   const visibleChats = useMemo(() => {
@@ -921,8 +947,9 @@ function ChatView() {
           className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "seller" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
           Я отвечаю
         </button>
-        <button type="button" onClick={() => setMode("buyer")}
-          className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "buyer" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
+        <button type="button" onClick={() => setMode("buyer")} disabled={!!current?.avito_chat_id}
+          title={current?.avito_chat_id ? "Тест недоступен для чата Авито. Создайте локальный чат без привязки." : "Тестовое сообщение от покупателя"}
+          className={`px-3.5 py-1.5 rounded-full text-xs transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${mode === "buyer" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
           Покупатель (тест)
         </button>
         <button type="button" onClick={() => void toggleAutopilot()}

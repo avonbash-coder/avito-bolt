@@ -364,55 +364,148 @@ async function messageExists(supabase: SupabaseClient, chatId: string, role: str
   return Boolean(data && data.length);
 }
 
-async function findExistingMessage(
+function normalizeMessageText(value: string): string {
+  return value.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function normalizeAvitoMessageId(value: unknown): string | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const id = String(value).trim();
+  return id || null;
+}
+
+async function findMessageByAvitoId(
   supabase: SupabaseClient,
   chatId: string,
-  role: "buyer" | "assistant" | "seller",
-  text: string,
-): Promise<{ id: string; status: string | null } | null> {
-  const roles = role === "buyer" ? ["buyer"] : ["assistant", "seller"];
+  avitoMessageId: string,
+): Promise<{ id: string; status: string | null; role: string | null } | null> {
   const { data } = await supabase
-    .from("messages").select("id, status")
+    .from("messages").select("id, status, role")
     .eq("chat_id", chatId)
-    .in("role", roles)
+    .eq("avito_message_id", avitoMessageId)
+    .limit(1)
+    .maybeSingle();
+  return data ?? null;
+}
+
+/** Ищем только незавершённую строку, которую можно превратить в реальное
+ *  отправленное сообщение. Это не общий text-дедуп: buyer-сообщения и
+ *  обычные sent-строки сюда не попадают. */
+async function findReusableOutgoing(
+  supabase: SupabaseClient,
+  chatId: string,
+  text: string,
+): Promise<{ id: string } | null> {
+  const normalized = normalizeMessageText(text);
+  if (!normalized) return null;
+  const { data } = await supabase
+    .from("messages").select("id, text, status, role")
+    .eq("chat_id", chatId)
+    .in("role", ["assistant", "seller"])
+    .in("status", ["draft", "pending", "failed"])
+    .eq("is_test", false)
+    .order("created_at", { ascending: false })
+    .limit(10);
+  const matches = (data ?? []).filter((row) => normalizeMessageText(String(row.text ?? "")) === normalized);
+  if (matches.length === 1) return { id: matches[0].id };
+  const pending = matches.filter((row) => row.status === "pending");
+  return pending.length === 1 ? { id: pending[0].id } : null;
+}
+
+async function findLegacySent(
+  supabase: SupabaseClient,
+  chatId: string,
+  role: "buyer" | "seller",
+  text: string,
+  createdAt: string,
+): Promise<{ id: string } | null> {
+  const normalized = normalizeMessageText(text);
+  if (!normalized) return null;
+  const { data } = await supabase
+    .from("messages")
+    .select("id, text, created_at")
+    .eq("chat_id", chatId)
+    .eq("role", role)
+    .eq("status", "sent")
     .eq("text", text)
-    .order("created_at", { ascending: true })
-    .limit(1);
-  return data?.[0] ?? null;
+    .eq("is_test", false)
+    .is("avito_message_id", null)
+    .order("created_at", { ascending: false })
+    .limit(10);
+  const at = Date.parse(createdAt) || 0;
+  const matches = (data ?? []).filter((row) => {
+    if (normalizeMessageText(String(row.text ?? "")) !== normalized) return false;
+    const rowAt = Date.parse(String(row.created_at ?? "")) || 0;
+    return at > 0 && rowAt > 0 && Math.abs(rowAt - at) <= 10 * 60_000;
+  });
+  return matches.length === 1 ? { id: matches[0].id } : null;
 }
 
 async function insertMessage(
   supabase: SupabaseClient,
   chatId: string,
-  role: "buyer" | "assistant" | "seller",
+  role: "buyer" | "seller",
   text: string,
   createdAt: string,
+  avitoMessageId: string,
   createdAtFromAvito = false,
 ): Promise<boolean> {
-  const existing = await findExistingMessage(supabase, chatId, role, text);
-  if (existing) {
-    // Реальное сообщение Авито могло быть раньше сохранено как черновик ИИ.
-    // Синхронизация подтверждает отправку и ставит время Авито.
-    const patch: Record<string, unknown> = {};
-    if (existing.status !== "sent") {
-      patch.status = "sent";
-      patch.send_error = null;
-      if (role !== "buyer") patch.role = "seller";
-    }
-    if (createdAtFromAvito) patch.created_at = createdAt;
-    if (Object.keys(patch).length) {
-      await supabase.from("messages").update(patch).eq("id", existing.id);
-    }
+  const existingById = await findMessageByAvitoId(supabase, chatId, avitoMessageId);
+  if (existingById) {
+    await supabase.from("messages").update({
+      role: role === "buyer" ? "buyer" : "seller",
+      status: "sent",
+      send_error: null,
+      ...(createdAtFromAvito ? { created_at: createdAt } : {}),
+    }).eq("id", existingById.id);
     return false;
   }
+
+  const legacy = await findLegacySent(supabase, chatId, role, text, createdAt);
+  if (legacy) {
+    await supabase.from("messages").update({
+      avito_message_id: avitoMessageId,
+      status: "sent",
+      send_error: null,
+    }).eq("id", legacy.id);
+    return false;
+  }
+
+  if (role !== "buyer") {
+    const reusable = await findReusableOutgoing(supabase, chatId, text);
+    if (reusable) {
+      await supabase.from("messages").update({
+        role: "seller",
+        status: "sent",
+        avito_message_id: avitoMessageId,
+        send_error: null,
+        ...(createdAtFromAvito ? { created_at: createdAt } : {}),
+      }).eq("id", reusable.id);
+      return false;
+    }
+  }
+
   const { error } = await supabase.from("messages").insert({
     chat_id: chatId,
     role,
     text,
     created_at: createdAt,
     status: "sent",
+    avito_message_id: avitoMessageId,
+    is_test: false,
   });
-  return !error;
+  if (error) {
+    if ((error as { code?: string }).code === "23505") {
+      const existing = await findMessageByAvitoId(supabase, chatId, avitoMessageId);
+      if (existing) {
+        await supabase.from("messages").update({ status: "sent", send_error: null }).eq("id", existing.id);
+      }
+      return false;
+    }
+    console.error("[avito-sync] message insert failed", { chatId, message: error.message });
+    return false;
+  }
+  return true;
 }
 
 /** Best-effort вызов ai-chat. Секреты и текст сообщения не логируются. */
@@ -552,6 +645,22 @@ Deno.serve(async (req: Request) => {
 
     const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
 
+    const leaseOwner = crypto.randomUUID();
+    const leaseType = chatIdFilter ? "chat" : "global";
+    const leaseId = chatIdFilter ?? "all";
+    const { data: leaseOk, error: leaseError } = await supabase.rpc("rpc_sync_lease_acquire", {
+      p_resource_type: leaseType,
+      p_resource_id: leaseId,
+      p_owner_id: leaseOwner,
+      p_ttl_seconds: chatIdFilter ? 90 : 240,
+    });
+    if (leaseError) {
+      console.warn("[avito-sync] lease unavailable, continuing without lock", { message: leaseError.message });
+    } else if (leaseOk !== true) {
+      return jsonResponse({ error: "Синхронизация уже выполняется. Повторите через несколько секунд.", busy: true }, 409, corsHeaders);
+    }
+
+    try {
     const clientId = (Deno.env.get("AVITO_CLIENT_ID") ?? "").trim();
     const clientSecret = (Deno.env.get("AVITO_CLIENT_SECRET") ?? "").trim();
     const fallbackUserId = (Deno.env.get("AVITO_USER_ID") ?? "").trim();
@@ -584,6 +693,7 @@ Deno.serve(async (req: Request) => {
 
     let importedChats = 0;
     let importedMessages = 0;
+    let skippedNoId = 0;
     let skippedServiceChats = 0;
     let skippedBuyerChats = 0;
     let aiReplies = 0;
@@ -773,10 +883,21 @@ Deno.serve(async (req: Request) => {
       for (const message of orderedMessages) {
         const text = extractText(message.content).trim();
         if (!text) continue;
+        const avitoMessageId = normalizeAvitoMessageId(message.id);
+        if (!avitoMessageId) {
+          skippedNoId++;
+          console.warn("[avito-sync] message without id skipped", {
+            chatId: chatRow.id,
+            direction: message.direction ?? null,
+            created: message.created ?? null,
+            type: message.type ?? null,
+          });
+          continue;
+        }
         const role = message.direction === "out" ? "seller" : "buyer";
         const avitoAt = avitoCreatedToIso(message.created);
         const createdAt = avitoAt ?? new Date().toISOString();
-        if (await insertMessage(supabase, chatRow.id, role, text, createdAt, Boolean(avitoAt))) importedMessages++;
+        if (await insertMessage(supabase, chatRow.id, role, text, createdAt, avitoMessageId, Boolean(avitoAt))) importedMessages++;
       }
 
       const buyerName = resolveBuyerName(
@@ -807,9 +928,19 @@ Deno.serve(async (req: Request) => {
       if (aiCandidate && realLastMsg) {
         const avitoAt = avitoCreatedToIso(realLastMsg.created);
         const createdAt = avitoAt ?? new Date().toISOString();
-        // Входящее уже в базе до вызова ai-chat: он не должен вставлять его повторно.
-        const inserted = await insertMessage(supabase, chatRow.id, "buyer", candidateText, createdAt, Boolean(avitoAt));
-        if (inserted) importedMessages++;
+        const avitoMessageId = normalizeAvitoMessageId(realLastMsg.id);
+        if (!avitoMessageId) {
+          skippedNoId++;
+          console.warn("[avito-sync] candidate message without id skipped", {
+            chatId: chatRow.id,
+            created: realLastMsg.created ?? null,
+            type: realLastMsg.type ?? null,
+          });
+        } else {
+          // Входящее уже в базе до вызова ai-chat: он не должен вставлять его повторно.
+          const inserted = await insertMessage(supabase, chatRow.id, "buyer", candidateText, createdAt, avitoMessageId, Boolean(avitoAt));
+          if (inserted) importedMessages++;
+        }
         aiAttempts.set(chatRow.id, Date.now());
         const result = await callAiChat(chatRow.id, candidateText, true);
         if (result.ok) aiReplies++;
@@ -820,11 +951,27 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({
       importedChats,
       importedMessages,
+      skippedMessagesNoId: skippedNoId,
       skippedServiceChats,
       skippedBuyerChats,
       aiReplies,
       aiErrors,
     }, 200, corsHeaders);
+    } finally {
+      if (!leaseError && leaseOk === true) {
+        try {
+          await supabase.rpc("rpc_sync_lease_release", {
+            p_resource_type: leaseType,
+            p_resource_id: leaseId,
+            p_owner_id: leaseOwner,
+          });
+        } catch (releaseError) {
+          console.warn("[avito-sync] lease release failed", {
+            message: releaseError instanceof Error ? releaseError.message : String(releaseError),
+          });
+        }
+      }
+    }
   } catch (err) {
     return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 500, corsHeaders);
   }

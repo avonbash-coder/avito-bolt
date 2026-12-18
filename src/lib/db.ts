@@ -40,9 +40,9 @@ export type Chat = {
 };
 // status/avito_message_id — этап 1 (миграция 20261216100000): 'draft' — черновик,
 // 'pending' — в момент отправки, 'sent' — ушло в Авито (avito_message_id
-// присвоен Авито, уникален — дубликаты исключены), 'failed' — сбой отправки.
+// присвоен Авито и уникален внутри чата), 'failed' — сбой отправки.
 // До применения миграции поля undefined — интерфейс их просто не показывает.
-export type Message = { id: string; chat_id: string; role: "buyer" | "assistant" | "seller"; text: string; confidence: number | null; created_at: string; status?: "draft" | "pending" | "sent" | "failed"; avito_message_id?: string | null; send_error?: string | null };
+export type Message = { id: string; chat_id: string; role: "buyer" | "assistant" | "seller"; text: string; confidence: number | null; created_at: string; status?: "draft" | "pending" | "sent" | "failed"; avito_message_id?: string | null; send_error?: string | null; is_test?: boolean };
 export type Lead = { id: string; chat_id: string | null; product_id: string | null; buyer_name: string; contact: string; summary: string; variant_info: string; status: "new" | "accepted" | "declined"; created_at: string };
 export type ReplyTemplate = { id: string; title: string; body: string; created_at: string };
 // stock_deducted: true — по заказу уже списана 1 шт. со склада (триггер

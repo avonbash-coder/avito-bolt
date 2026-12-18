@@ -166,16 +166,25 @@ Deno.serve(async (req: Request) => {
     const message = body?.message;
     // hub: true — вопрос продавца во вкладке «ИИ», а не сообщение покупателя
     const hub = body?.hub === true;
+    const test = body?.test === true;
     // avito-sync уже импортировал входящее — не вставляем его повторно.
     const skipBuyerInsert = body?.skipBuyerInsert === true;
     if (!chatId || typeof message !== "string" || !message.trim()) {
       return jsonResponse({ error: "Нужны chatId и message" }, 400, corsHeaders);
     }
 
+    const { data: testChat } = await supabase
+      .from("chats").select("avito_chat_id").eq("id", chatId).maybeSingle();
+    if (test && testChat?.avito_chat_id) {
+      return jsonResponse({
+        error: "Тестовый режим недоступен для чата, привязанного к Авито. Создайте локальный чат без avito_chat_id.",
+      }, 409, corsHeaders);
+    }
+
     // Save buyer message
     if (!skipBuyerInsert) {
       const { error: msgErr } = await supabase.from("messages").insert({
-        chat_id: chatId, role: "buyer", text: message.trim(),
+        chat_id: chatId, role: "buyer", text: message.trim(), is_test: test,
       });
       if (msgErr) throw new Error(msgErr.message);
     }
@@ -326,13 +335,14 @@ Deno.serve(async (req: Request) => {
           status: fields.status,
           confidence: fields.confidence,
           send_error: fields.sendError ? fields.sendError.slice(0, 500) : null,
+          is_test: test,
           ...(fields.avitoMessageId ? { avito_message_id: fields.avitoMessageId } : {}),
         }).select("id").maybeSingle();
       if (saveErr) {
         // 23505 — дедупликация по avito_message_id: сообщение уже записано.
         if ((saveErr as { code?: string }).code === "23505" && fields.avitoMessageId) {
           const { data: existing } = await supabase
-            .from("messages").select("id").eq("avito_message_id", fields.avitoMessageId).maybeSingle();
+            .from("messages").select("id").eq("chat_id", chatId).eq("avito_message_id", fields.avitoMessageId).maybeSingle();
           return existing?.id ?? null;
         }
         throw new Error(saveErr.message);

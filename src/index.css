@@ -3,6 +3,12 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    /* env() на части Android-WebView равен 0; 28/24 px — минимальный запас
+       под статус-бар и системную навигацию. */
+    --safe-top: max(env(safe-area-inset-top, 0px), 28px);
+    --safe-bottom: max(env(safe-area-inset-bottom, 0px), 24px);
+  }
   body {
     @apply bg-black text-white;
   }
@@ -47,35 +53,48 @@ body,
   left: 0;
   right: 0;
   z-index: 30;
-  height: env(safe-area-inset-top, 0px);
+  height: var(--safe-top);
   background: #000000;
   pointer-events: none;
 }
 
 .home-search-sticky {
   position: sticky;
-  top: env(safe-area-inset-top, 0px);
+  top: var(--safe-top);
   z-index: 40;
   background: #000000;
   box-shadow: 0 10px 24px rgba(0, 0, 0, 0.65);
 }
 
 .app-header {
-  padding-top: calc(env(safe-area-inset-top, 0px) + 0.75rem);
+  top: var(--safe-top);
+  padding-top: 0.75rem;
 }
 
 .app-bottom-nav {
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: var(--safe-bottom);
+}
+
+/* Нижняя системная полоса остаётся чёрной, а не цветом карточки. */
+.app-bottom-nav::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--safe-bottom);
+  background: #000000;
+  pointer-events: none;
 }
 
 .app-main {
-  padding-top: calc(env(safe-area-inset-top, 0px) + 1rem);
-  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 6rem);
+  padding-top: calc(var(--safe-top) + 1rem);
+  padding-bottom: calc(var(--safe-bottom) + 6rem);
 }
 
 /* Экран подменю: фиксированная шапка не должна перекрывать начало контента. */
 .app-main-with-header {
-  padding-top: calc(env(safe-area-inset-top, 0px) + 4.5rem);
+  padding-top: calc(var(--safe-top) + 4.5rem);
 }
 
 @layer components {

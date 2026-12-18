@@ -402,6 +402,35 @@ async function findReusableOutgoing(
   return pending.length === 1 ? { id: pending[0].id } : null;
 }
 
+async function findLegacySent(
+  supabase: SupabaseClient,
+  chatId: string,
+  role: "buyer" | "seller",
+  text: string,
+  createdAt: string,
+): Promise<{ id: string } | null> {
+  const normalized = normalizeMessageText(text);
+  if (!normalized) return null;
+  const { data } = await supabase
+    .from("messages")
+    .select("id, text, created_at")
+    .eq("chat_id", chatId)
+    .eq("role", role)
+    .eq("status", "sent")
+    .eq("text", text)
+    .eq("is_test", false)
+    .is("avito_message_id", null)
+    .order("created_at", { ascending: false })
+    .limit(10);
+  const at = Date.parse(createdAt) || 0;
+  const matches = (data ?? []).filter((row) => {
+    if (normalizeMessageText(String(row.text ?? "")) !== normalized) return false;
+    const rowAt = Date.parse(String(row.created_at ?? "")) || 0;
+    return at > 0 && rowAt > 0 && Math.abs(rowAt - at) <= 10 * 60_000;
+  });
+  return matches.length === 1 ? { id: matches[0].id } : null;
+}
+
 async function insertMessage(
   supabase: SupabaseClient,
   chatId: string,
@@ -419,6 +448,16 @@ async function insertMessage(
       send_error: null,
       ...(createdAtFromAvito ? { created_at: createdAt } : {}),
     }).eq("id", existingById.id);
+    return false;
+  }
+
+  const legacy = await findLegacySent(supabase, chatId, role, text, createdAt);
+  if (legacy) {
+    await supabase.from("messages").update({
+      avito_message_id: avitoMessageId,
+      status: "sent",
+      send_error: null,
+    }).eq("id", legacy.id);
     return false;
   }
 

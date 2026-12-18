@@ -24,6 +24,10 @@ import { corsPreflight, resolveCors } from "../_shared/cors.ts";
  *   - unread_count → считаем по messages[].is_read === false;
  *   - last_message_read → messages[].read > 0 у последнего исходящего.
  *
+ * Список чатов читается страницами, чтобы в базу попадали все диалоги,
+ * а не только первые 50. Сообщения подтягиваются для свежих чатов; у старых
+ * превью берётся из списка, история догружается при открытии диалога.
+ *
  * Служебные чаты (chat.type / chat_types / context.type = support/system/a2u)
  * не импортируются и не обновляются. Старые строки не удаляются.
  *
@@ -255,6 +259,15 @@ const SERVICE_CHAT_TYPES = new Set(["support", "system", "service", "notificatio
 const AI_RETRY_COOLDOWN_MS = 10 * 60_000;
 const aiAttempts = new Map<string, number>();
 
+// Авито отдаёт чаты страницами. Раньше запрашивались только первые 50,
+// поэтому старые диалоги не попадали в базу и список выглядел неполным.
+const CHAT_PAGE_SIZE = 50;
+const MAX_CHAT_PAGES = 40;
+// Сообщения тянем только для свежих чатов: 394 чата × запрос сообщений
+// не влезают в лимит Авито и таймаут Edge Function. Остальные чаты
+// получают превью из списка, а история догружается при открытии.
+const MESSAGE_SYNC_LIMIT = 50;
+
 /** Служебный чат только по полям API, без эвристик по имени. */
 function isServiceChat(chat: AvitoChat): boolean {
   const types: string[] = [];
@@ -285,7 +298,10 @@ function buildMetadata(chat: AvitoChat, sellerId: number, buyer: BuyerInfo, mess
     : chat.last_message && !isSystemMessage(chat.last_message, participantIds)
       ? chat.last_message
       : null;
-  const lastMessageAt = avitoCreatedToIso(realLast?.created) ?? null;
+  // Время последнего сообщения берём у любого реального сообщения, включая
+  // фото/товар/ссылку: иначе чат с картинкой в конце выглядел старым.
+  const lastForList = actualLast && !isSystemMessage(actualLast, participantIds) ? actualLast : realLast;
+  const lastMessageAt = avitoCreatedToIso(lastForList?.created) ?? null;
   const lastMessageRead = !isSystemMessage(actualLast, participantIds)
     && actualLast?.direction === "out"
     && typeof actualLast.read === "number"
@@ -298,9 +314,11 @@ function buildMetadata(chat: AvitoChat, sellerId: number, buyer: BuyerInfo, mess
     itemTitle: chat.context?.value?.title?.trim() || null,
     price: parsePrice(chat.context?.value?.price_string),
     itemImageUrl: pickItemImage(chat.context?.value?.images),
-    lastMessageText: extractText(realLast?.content).trim() || null,
+    lastMessageText: extractText(lastForList?.content).trim() || null,
     lastMessageAt,
-    unreadCount: realMessages.filter((message) => message.direction === "in" && message.is_read === false).length,
+    unreadCount: messages.length
+      ? realMessages.filter((message) => message.direction === "in" && message.is_read === false).length
+      : Number(chat.unread_count ?? 0),
     lastMessageRead,
   };
 }
@@ -446,6 +464,35 @@ async function avitoGet(token: string, url: string): Promise<{ ok: boolean; stat
   return { ok: res.ok, status: res.status, data };
 }
 
+/** Все чаты кабинета: Авито отдаёт их страницами по 50. */
+async function fetchAllChats(token: string, avitoUserId: number): Promise<AvitoChat[]> {
+  const byId = new Map<string, AvitoChat>();
+  for (let page = 0; page < MAX_CHAT_PAGES; page++) {
+    const offset = page * CHAT_PAGE_SIZE;
+    const res = await avitoGet(
+      token,
+      `https://api.avito.ru/messenger/v2/accounts/${avitoUserId}/chats?unread_only=false&limit=${CHAT_PAGE_SIZE}&offset=${offset}`,
+    );
+    if (!res.ok) {
+      throw new Error(`Авито не отдало список чатов (HTTP ${res.status}, страница ${page + 1}). Проверьте ключи и тариф мессенджер-API.`);
+    }
+    const pageChats = ((res.data as { chats?: AvitoChat[] })?.chats ?? []);
+    let added = 0;
+    for (const chat of pageChats) {
+      if (chat?.id && !byId.has(chat.id)) {
+        byId.set(chat.id, chat);
+        added++;
+      }
+    }
+    console.log("[avito-sync] chats page", { page: page + 1, offset, received: pageChats.length, added, total: byId.size });
+    // API без offset вернёт те же 50 чатов — не зацикливаемся.
+    if (pageChats.length < CHAT_PAGE_SIZE || added === 0) break;
+  }
+  return [...byId.values()].sort((a, b) =>
+    createdSortValue(b.last_message?.created ?? b.updated) - createdSortValue(a.last_message?.created ?? a.updated)
+  );
+}
+
 async function getAccessToken(clientId: string, clientSecret: string): Promise<string> {
   const res = await fetch("https://api.avito.ru/token", {
     method: "POST",
@@ -490,6 +537,8 @@ Deno.serve(async (req: Request) => {
   try {
     const body = await req.json().catch(() => ({}));
     const chatIdFilter: string | undefined = body?.chatId;
+    // Ленивая догрузка истории при открытии чата не должна запускать автопилот.
+    const skipAi = body?.skipAi === true;
 
     const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
 
@@ -513,9 +562,7 @@ Deno.serve(async (req: Request) => {
       const res = await avitoGet(token, `https://api.avito.ru/messenger/v2/accounts/${avitoUserId}/chats/${encodeURIComponent(chatIdFilter)}`);
       chats = res.ok && res.data ? [res.data as AvitoChat] : [{ id: chatIdFilter }];
     } else {
-      const res = await avitoGet(token, `https://api.avito.ru/messenger/v2/accounts/${avitoUserId}/chats?unread_only=false&limit=50`);
-      if (!res.ok) throw new Error(`Авито не отдало список чатов (HTTP ${res.status}). Проверьте, что ключи выпущены на тот кабинет, где идут переписки, и тариф аккаунта допускает мессенджер API.`);
-      chats = ((res.data as { chats?: AvitoChat[] })?.chats ?? []);
+      chats = await fetchAllChats(token, avitoUserId);
     }
 
     console.log("[avito-sync] start", {
@@ -531,7 +578,7 @@ Deno.serve(async (req: Request) => {
     let aiReplies = 0;
     let aiErrors = 0;
 
-    for (const chat of chats) {
+    for (const [chatIndex, chat] of chats.entries()) {
       if (isServiceChat(chat)) {
         skippedServiceChats++;
         console.log("[avito-sync] service chat skipped", {
@@ -577,10 +624,13 @@ Deno.serve(async (req: Request) => {
       if (!localChat) continue;
       const chatRow = localChat;
 
-      const msgRes = await avitoGet(
-        token,
-        `https://api.avito.ru/messenger/v3/accounts/${avitoUserId}/chats/${encodeURIComponent(avitoChatId)}/messages/?limit=50`,
-      );
+      const shouldSyncMessages = chatIndex < MESSAGE_SYNC_LIMIT;
+      const msgRes = shouldSyncMessages
+        ? await avitoGet(
+          token,
+          `https://api.avito.ru/messenger/v3/accounts/${avitoUserId}/chats/${encodeURIComponent(avitoChatId)}/messages/?limit=50`,
+        )
+        : { ok: false, status: 0, data: null };
 
       const messages: AvitoMessage[] = msgRes.ok
         ? ((msgRes.data as { messages?: AvitoMessage[] })?.messages ?? [])
@@ -657,7 +707,9 @@ Deno.serve(async (req: Request) => {
 
       let aiSkipReason: string | null = null;
       let aiCandidate = false;
-      if (!autopilotEnabled) aiSkipReason = "autopilot_disabled";
+      if (skipAi) aiSkipReason = "manual_message_sync";
+      else if (!autopilotEnabled) aiSkipReason = "autopilot_disabled";
+      else if (!shouldSyncMessages) aiSkipReason = "messages_not_loaded";
       else if (!realLastMsg) aiSkipReason = "no_real_last_message";
       else if (realLastMsg.direction !== "in") aiSkipReason = `last_message_${realLastMsg.direction ?? "unknown"}`;
       else if (hasSentAnswer) aiSkipReason = "already_answered";
@@ -722,7 +774,7 @@ Deno.serve(async (req: Request) => {
         buyer_online: metadata.buyerOnline,
         updated_at: new Date().toISOString(),
         // При сбое messages не обнуляем превью, счётчик и статус прочтения.
-        ...(messagesAvailable ? {
+        ...(messagesAvailable || chat.last_message ? {
           last_message_text: metadata.lastMessageText,
           last_message_at: metadata.lastMessageAt,
           unread_count: metadata.unreadCount,

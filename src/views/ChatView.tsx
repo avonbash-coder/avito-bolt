@@ -271,6 +271,8 @@ function ScanWaitlistSheet({
 
 function ChatView() {
   const [chats, setChats] = useState<Chat[]>([]);
+  const chatsRef = useRef<Chat[]>([]);
+  const syncedChatsRef = useRef<Set<string>>(new Set());
   const [lastByChat, setLastByChat] = useState<Record<string, LastInfo>>({});
   const [products, setProducts] = useState<Product[]>([]);
   const [templates, setTemplates] = useState<ReplyTemplate[]>([]);
@@ -323,6 +325,8 @@ function ChatView() {
     supabase.from("products").select("*").order("name").then(({ data }) => setProducts(data ?? []));
     supabase.from("reply_templates").select("*").order("created_at").then(({ data }) => setTemplates(data ?? []));
   }, [refresh]);
+
+  useEffect(() => { chatsRef.current = chats; }, [chats]);
 
   // Страховка на случай, если Realtime не доставил событие: после каждого
   // успешного автосинка перечитываем список и открытый диалог.
@@ -400,6 +404,14 @@ function ChatView() {
   const openChat = useCallback((id: string) => {
     setActiveId(id);
     setMessages([]);
+    const chat = chatsRef.current.find((item) => item.id === id);
+    if (chat?.avito_chat_id && !syncedChatsRef.current.has(id)) {
+      syncedChatsRef.current.add(id);
+      void syncAvito(chat.avito_chat_id)
+        .then(() => loadMessages(id))
+        .then(setMessages)
+        .catch(() => { syncedChatsRef.current.delete(id); });
+    }
     setInput("");
     setTeachPair(null);
     setError("");

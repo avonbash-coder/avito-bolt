@@ -99,7 +99,7 @@ function notifySync(result: AvitoSyncResult) {
 /** Один общий синк на всё приложение: параллельные вызовы ждут тот же запрос. */
 export async function syncAvito(chatId?: string): Promise<AvitoSyncResult> {
   if (chatId) {
-    const result = await callFn<AvitoSyncResult>("avito-sync", { chatId });
+    const result = await callFn<AvitoSyncResult>("avito-sync", { chatId, skipAi: true });
     notifySync(result);
     return result;
   }
@@ -226,14 +226,27 @@ export function aiKeysCheck(id: string) {
   }>("ai-keys-api", { action: "check", id });
 }
 
-export async function loadMessages(chatId: string): Promise<Message[]> { const { data, error } = await supabase.from("messages").select("*").eq("chat_id", chatId).order("created_at", { ascending: false }).limit(200); if (error) throw error; return (data ?? []).reverse(); }
+export async function loadMessages(chatId: string): Promise<Message[]> {
+  const { data, error } = await supabase
+    .from("messages")
+    .select("*")
+    .eq("chat_id", chatId)
+    .order("created_at", { ascending: false })
+    .limit(200);
+  if (error) throw error;
+  return (data ?? []).slice().sort((a, b) => (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0));
+}
 export async function loadChats(): Promise<Chat[]> {
   const { data, error } = await supabase
     .from("chats")
     .select("*")
     .order("last_message_at", { ascending: false, nullsFirst: false })
     .order("updated_at", { ascending: false })
-    .limit(100);
+    .limit(500);
   if (error) throw error;
-  return data ?? [];
+  return (data ?? []).slice().sort((a, b) => {
+    const at = Date.parse(a.last_message_at ?? a.updated_at ?? "") || 0;
+    const bt = Date.parse(b.last_message_at ?? b.updated_at ?? "") || 0;
+    return bt - at;
+  });
 }

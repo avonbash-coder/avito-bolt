@@ -9,7 +9,7 @@
  * Правила для сообщений покупателям:
  *   - ответы ИИ: 5 сообщений в минуту, интервал 8–25 секунд;
  *   - ручная отправка продавцом: 20 сообщений в минуту, интервал 2–3 секунды;
- *   - тихие часы 23:00–08:00 — только для ИИ (часовой пояс QUIET_TZ,
+ *   - тихие часы 01:00–08:00 — только для ИИ (часовой пояс QUIET_TZ,
  *     по умолчанию Asia/Yekaterinburg — город продавца из приложения);
  *   - setPrice — отдельный бакет, 6/мин и интервал 3 с;
  *   - превышение → HTTP 429 вызывающей стороне.
@@ -54,13 +54,13 @@ export function aiDailyTokenLimit(): number {
   return Number.isFinite(env) && env > 0 ? env : 200_000;
 }
 
-/** Тихие часы 23:00–08:00 (пункт 6.3). true — сейчас отправлять нельзя. */
+/** Тихие часы 01:00–08:00 (пункт 6.3). true — сейчас отправлять нельзя. */
 export function inQuietHours(nowMs = Date.now()): boolean {
   const tz = (Deno.env.get("QUIET_TZ") ?? "Asia/Yekaterinburg").trim() || "Asia/Yekaterinburg";
   const hour = Number(
     new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "numeric", hour12: false }).format(nowMs),
   );
-  return hour >= 23 || hour < 8;
+  return hour >= 1 && hour < 8;
 }
 
 /** Секунд до конца тихих часов (для текста ошибки). */
@@ -69,7 +69,7 @@ export function quietHoursRetryAfterSec(nowMs = Date.now()): number {
   const hour = Number(
     new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "numeric", hour12: false }).format(nowMs),
   );
-  return hour >= 23 ? (31 - hour) * 3600 : (8 - hour) * 3600;
+  return hour >= 1 && hour < 8 ? (8 - hour) * 3600 : 0;
 }
 
 /** Ошибка «миграция не применена» — лимиты без rate_events не работают. */

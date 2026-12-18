@@ -40,7 +40,7 @@ import { getAvitoToken, getAvitoUserId, sendAvitoMessage } from "../_shared/avit
  *         проверено, можно отправлять.
  *   - Реальная отправка в Авито (/messenger/v1) с записью avito_message_id,
  *     status='sent', дедупликацией, лимитами 5/мин + джиттер 8–25 с и
- *     тихими часами 23:00–08:00 (6.1/6.3).
+ *     тихими часами 01:00–08:00 (6.1/6.3).
  *
  * Ошибки провайдера возвращаются структурированно:
  *   { error, httpStatus, providerCode, providerMessage, model, endpoint, hint, retried }
@@ -78,7 +78,7 @@ type SendStatus =
   | "local"         // тестовый чат без привязки к Авито — только в базу
   | "draft"         // автопилот выключен: черновик ждёт продавца
   | "blocked"       // стоп-слово в ответе — отправка остановлена (6.2)
-  | "quiet_hours"   // тихие часы 23:00–08:00 (6.3)
+  | "quiet_hours"   // тихие часы 01:00–08:00 (6.3)
   | "rate_limited"  // лимит 5/мин или интервал 8–25 с — черновик сохранён (6.3)
   | "failed"        // Авито не приняло сообщение — черновик помечен ошибкой
   | "skipped";      // режим hub (чат продавца с Z.ai)
@@ -412,7 +412,7 @@ Deno.serve(async (req: Request) => {
           escalated = true;
         } else if (inQuietHours()) {
           sendStatus = "quiet_hours";
-          sendError = "Тихие часы (23:00–08:00): ответ ИИ сохранён черновиком и уйдёт после вашего взгляда утром.";
+          sendError = "Тихие часы (01:00–08:00): ответ ИИ сохранён черновиком и уйдёт после вашего взгляда утром.";
           messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
           needsAttention = true;
           escalated = true;

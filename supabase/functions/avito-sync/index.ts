@@ -354,6 +354,10 @@ async function messageExists(supabase: SupabaseClient, chatId: string, role: str
   return Boolean(data && data.length);
 }
 
+function normalizeMessageText(value: string): string {
+  return value.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
 async function findExistingMessage(
   supabase: SupabaseClient,
   chatId: string,
@@ -361,14 +365,28 @@ async function findExistingMessage(
   text: string,
 ): Promise<{ id: string; status: string | null } | null> {
   const roles = role === "buyer" ? ["buyer"] : ["assistant", "seller"];
-  const { data } = await supabase
+  const { data: exact } = await supabase
     .from("messages").select("id, status")
     .eq("chat_id", chatId)
     .in("role", roles)
     .eq("text", text)
     .order("created_at", { ascending: true })
     .limit(1);
-  return data?.[0] ?? null;
+  if (exact?.[0]) return exact[0];
+
+  // ИИ мог сохранить черновик с другим пробелом/регистром. Сверяем
+  // нормализованный текст, чтобы не оставлять «черновик» рядом с реальным
+  // отправленным сообщением.
+  const normalized = normalizeMessageText(text);
+  if (!normalized) return null;
+  const { data: rows } = await supabase
+    .from("messages").select("id, status, text")
+    .eq("chat_id", chatId)
+    .in("role", roles)
+    .order("created_at", { ascending: true })
+    .limit(500);
+  const match = (rows ?? []).find((row) => normalizeMessageText(String(row.text ?? "")) === normalized);
+  return match ? { id: match.id, status: match.status } : null;
 }
 
 async function insertMessage(

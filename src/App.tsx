@@ -25,6 +25,7 @@ import ProductsView from "@/views/ProductsView";
 import { supabase } from "@/lib/db";
 import { AVITO_SYNC_EVENT, syncAvito } from "@/lib/api";
 import { runBackHandlers } from "@/lib/back";
+import { OPEN_CHAT_EVENT } from "@/lib/nav";
 
 type MenuItem = { id: string; label: string; icon: typeof LayoutDashboard };
 type Tab = "home" | "chats" | "stock" | "ai" | "profile";
@@ -538,6 +539,14 @@ function App() {
     setMenuItem(null);
     setTab(id);
   }, [tab, menuItem, pushNav]);
+
+  // «Открыть чат в приложении» из листа ожидания: сначала показываем вкладку чатов,
+  // ChatView забирает сохранённый chatId и открывает диалог.
+  useEffect(() => {
+    const onOpenChat = () => selectTab("chats");
+    window.addEventListener(OPEN_CHAT_EVENT, onOpenChat);
+    return () => window.removeEventListener(OPEN_CHAT_EVENT, onOpenChat);
+  }, [selectTab]);
 
   return (
     <div className="min-h-screen bg-black text-white flex justify-center">

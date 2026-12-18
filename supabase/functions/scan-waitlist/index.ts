@@ -10,9 +10,9 @@ import { llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
  * chats/messages из Supabase и возвращает кандидатов. Добавление в лист
  * ожидания делает пользователь в интерфейсе после подтверждения.
  *
- * Заявка — покупатель просит отсутствующий размер/цвет, просит сообщить
- * когда товар появится или привезти/найти вариант. Обычные вопросы о наличии,
- * заказы и доставка заявкой не считаются.
+ * Заявка — покупатель хочет купить конкретный вариант, товара сейчас нет,
+ * и покупатель согласился ждать/получить сообщение. Обычные вопросы о наличии,
+ * цене или цвете, а также текущие заказы заявкой не считаются.
  *
  * CORS: общий _shared/cors.ts — OPTIONS обрабатывается до X-App-Secret.
  * СЕКРЕТЫ: APP_SHARED_SECRET, AI_API_KEY (резерв), SITE_ORIGIN.
@@ -23,12 +23,15 @@ const MAX_CHATS = 20;
 const MAX_CANDIDATES = 8;
 const MESSAGES_PER_CHAT = 12;
 const BATCH_SIZE = 4;
-const AVITO_MESSENGER_URL = "https://www.avito.ru/profile/messenger";
 
 const KEYWORDS = [
   "размер", "цвет", "расцвет", "нет в наличии", "в наличии", "наличие",
   "когда будет", "когда появится", "сообщите", "привезите", "привез",
   "жду", "ждём", "ждем", "осталось", "будет ли", "нужен", "нужны",
+  // Намерение купить и согласие ждать: без них сканер пропускал
+  // «Вам написать?» → «Да».
+  "хочу", "куплю", "закаж", "беру", "оформ", "напиш", "напишу",
+  "буду ждать", "подожду", "новая партия",
 ];
 
 type ChatRow = {
@@ -51,9 +54,9 @@ type Candidate = {
   productId: string | null;
   desired: string;
   quote: string;
+  reason: string;
   confidence: number;
   avitoChatId: string | null;
-  contact: string;
   alreadyExists: boolean;
 };
 
@@ -74,12 +77,6 @@ function accessError(req: Request): string | null {
 
 function normalize(value: string): string {
   return (value ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-}
-
-function chatLink(): string {
-  // У Авито нет рабочей web-ссылки на конкретный диалог: /profile/messenger/chats/{id}
-  // отдаёт 404. Открываем мессенджер, где продавец находит чат по имени.
-  return AVITO_MESSENGER_URL;
 }
 
 function formatTranscript(chat: ChatRow, messages: MessageRow[]): string {
@@ -130,12 +127,17 @@ function buildPrompt(batch: PreparedChat[]): { system: string; user: string } {
   return {
     system: [
       "Ты анализируешь переписку продавца на Авито и ищешь заявки в лист ожидания.",
-      "Заявка — покупатель явно просит размер/цвет/количество, которого нет, просит сообщить, когда товар появится, или просит привезти/найти нужный вариант.",
-      "Если покупатель просто называет размер или цвет для покупки и товар есть — это НЕ заявка.",
-      "Не считай заявкой обычный вопрос о наличии, если товар есть; заказ; доставку; отзыв; благодарность.",
+      "Заявка на будущую сделку — это НЕ любой вопрос о товаре. Нужны одновременно три признака:",
+      "1) покупатель хочет купить конкретный вариант: «хочу», «куплю», «закажите», «беру», «оформите», «можно заказать» плюс размер/цвет/количество;",
+      "2) товара сейчас нет: продавец пишет «нет», «разобрали», «закончилось», «будет позже», «новая партия»;",
+      "3) покупатель согласился ждать или попросил написать: «да», «напишите», «буду ждать», «сообщите, когда будет».",
+      "Если товар есть и можно купить сейчас — это НЕ заявка.",
+      "Если покупатель только спрашивает наличие/цвет/цену или называет параметры ребёнка — это НЕ заявка.",
+      "Если «Да» — это ответ на «Вам написать?» или «Ждать?», это согласие. В таком случае quote — именно «Да», а reason объясняет, на что оно отвечает.",
+      "confidence: 0.9–1.0 только если все три признака явные; 0.6–0.8 если один признак подразумевается; ниже 0.6 не возвращай.",
       "Верни СТРОГО JSON-массив без markdown и пояснений. Каждый объект:",
-      '{"chatId":"...", "buyerName":"...", "product":"...", "desired":"...", "quote":"...", "confidence":0.0}',
-      "desired — размер/цвет/количество словами покупателя. quote — ТОЧНАЯ короткая фраза покупателя, по которой ты понял, что это заявка. confidence — от 0 до 1.",
+      '{"chatId":"...", "buyerName":"...", "product":"...", "desired":"...", "quote":"...", "reason":"...", "confidence":0.0}',
+      "desired — размер/цвет/количество словами покупателя. quote — ТОЧНАЯ короткая фраза покупателя, доказывающая заявку. reason — коротко, почему это заявка, например «согласилась ждать новую партию». confidence — от 0 до 1.",
       "Если заявок нет — верни [].",
     ].join(" "),
     user: batch.map(({ chat, messages }) => formatTranscript(chat, messages)).join("\n\n"),
@@ -179,14 +181,11 @@ Deno.serve(async (req: Request) => {
     }));
 
     // Дешёвый предфильтр: ИИ получает только чаты, где вообще есть намёк
-    // на размер/цвет/наличие. Это экономит токены и время.
+    // на размер/цвет/наличие. Смотрим и покупателя, и продавца: согласие
+    // «Да» часто понятно только вместе с вопросом «Вам написать?».
     const prepared = withMessages.filter(({ messages }) => {
-      const buyerText = messages
-        .filter((message) => message.role === "buyer")
-        .map((message) => message.text)
-        .join(" ")
-        .toLowerCase();
-      return KEYWORDS.some((keyword) => buyerText.includes(keyword));
+      const text = messages.map((message) => message.text).join(" ").toLowerCase();
+      return KEYWORDS.some((keyword) => text.includes(keyword));
     }).slice(0, MAX_CANDIDATES);
 
     if (!prepared.length) {
@@ -262,6 +261,7 @@ Deno.serve(async (req: Request) => {
         if (!chat) continue;
         const desired = String(item.desired ?? "").trim().slice(0, 200);
         const quote = String(item.quote ?? "").trim().slice(0, 500);
+        const reason = String(item.reason ?? "").trim().slice(0, 300);
         if (!quote) continue;
         const confidenceRaw = Number(item.confidence);
         const confidence = Number.isFinite(confidenceRaw) ? Math.max(0, Math.min(1, confidenceRaw)) : 0.5;
@@ -275,9 +275,9 @@ Deno.serve(async (req: Request) => {
           productId: chat.product_id,
           desired,
           quote,
+          reason,
           confidence,
           avitoChatId: chat.avito_chat_id,
-          contact: chatLink(),
           alreadyExists: false,
         });
       }

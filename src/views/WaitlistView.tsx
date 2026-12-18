@@ -1,16 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { BellRing, Plus, Trash2 } from "lucide-react";
 import { supabase, type Product, type WaitlistRow } from "@/lib/db";
+import { requestOpenChat } from "@/lib/nav";
 import { Button, Card, EmptyState, Loading, PageHeader } from "@/components/ui";
-
-const AVITO_MESSENGER_URL = "https://www.avito.ru/profile/messenger";
-
-function safeContactLink(contact: string): string | null {
-  if (!contact) return null;
-  // Старые записи хранят нерабочий /profile/messenger/chats/{id} — ведём в мессенджер.
-  if (contact.includes("/profile/messenger/chats/")) return AVITO_MESSENGER_URL;
-  return contact.startsWith("http") ? contact : null;
-}
 
 function WaitlistView() {
   const [rows, setRows] = useState<WaitlistRow[]>([]);
@@ -76,7 +68,6 @@ function WaitlistView() {
         <div className="grid gap-3">
           {rows.map((row) => {
             const product = products.find((p) => p.id === row.product_id);
-            const link = safeContactLink(row.contact);
             return (
               <Card key={row.id} className="p-4">
                 <div className="flex items-start gap-3">
@@ -98,14 +89,15 @@ function WaitlistView() {
                     {row.note && <p className="text-xs text-[#8E8E93] whitespace-pre-wrap">{row.note}</p>}
 
                     <div className="pt-1">
-                      {link ? (
-                        <a href={link} target="_blank" rel="noreferrer" className="text-sm text-[#A855F7] underline">
-                          Открыть мессенджер Авито
-                        </a>
-                      ) : row.contact ? (
+                      {row.chat_id ? (
+                        <button type="button" onClick={() => requestOpenChat(row.chat_id!)}
+                          className="text-sm text-[#A855F7] underline">
+                          Открыть чат в приложении
+                        </button>
+                      ) : row.contact && !row.contact.startsWith("http") ? (
                         <span className="text-sm text-[#8E8E93]">{row.contact}</span>
                       ) : (
-                        <span className="text-sm text-[#8E8E93]">Контакт не указан</span>
+                        <span className="text-sm text-[#8E8E93]">Чат не привязан</span>
                       )}
                     </div>
                   </div>

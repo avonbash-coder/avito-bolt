@@ -854,8 +854,11 @@ function ChatView() {
 
   // ============ Открытый диалог: на всю ширину ============
   return (
-    <div className="flex flex-col h-[70vh] min-h-[460px]">
-      <div className="flex items-center gap-2 pb-2 border-b border-[#2C2C2E]">
+    <div
+      className="fixed inset-0 z-50 mx-auto flex w-full max-w-md flex-col bg-black"
+      style={{ paddingTop: "var(--safe-top)", paddingBottom: "var(--safe-bottom)" }}
+    >
+      <div className="flex items-center gap-2 px-3 pt-2 pb-2 border-b border-[#2C2C2E] shrink-0">
         <button onClick={backToList} aria-label="Назад" title="Назад"
           className="w-9 h-9 rounded-full flex items-center justify-center text-white hover:bg-[#2C2C2E] shrink-0">
           <ChevronLeft className="w-5 h-5" />
@@ -875,7 +878,7 @@ function ChatView() {
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-1 py-3 space-y-2">
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 space-y-2">
         {draftCount > 0 && (
           <div className="flex items-center justify-between gap-2 px-1 pb-1 text-[11px] text-[#8E8E93]">
             <span>Черновики ИИ: {draftCount}. Покупателю не отправлены.</span>
@@ -937,47 +940,49 @@ function ChatView() {
         <div ref={bottomRef} />
       </div>
 
-      {templates.length > 0 && (
-        <div className="px-1 pt-2 pb-1 flex gap-2 overflow-x-auto">
-          {templates.map((template) => (
-            <button key={template.id} onClick={() => setInput(template.body)}
-              className="whitespace-nowrap text-xs px-3 py-1.5 rounded-full bg-[#2C2C2E] text-white hover:bg-[#3A3A3C]">
-              {template.title}
-            </button>
-          ))}
-        </div>
-      )}
+      <div className="shrink-0 px-3 pb-2">
+        {templates.length > 0 && (
+          <div className="px-1 pt-2 pb-1 flex gap-2 overflow-x-auto">
+            {templates.map((template) => (
+              <button key={template.id} onClick={() => setInput(template.body)}
+                className="whitespace-nowrap text-xs px-3 py-1.5 rounded-full bg-[#2C2C2E] text-white hover:bg-[#3A3A3C]">
+                {template.title}
+              </button>
+            ))}
+          </div>
+        )}
 
-      {/* Режим ввода: ручной ответ продавца или тестовое сообщение покупателя.
-          Справа — тумблер автопилота (пункт 6.3): «выкл» = ответы ИИ остаются
-          черновиками и не уходят покупателям в Авито. */}
-      <div className="flex items-center gap-2 pt-2">
-        <button type="button" onClick={() => setMode("seller")}
-          className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "seller" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
-          Я отвечаю
-        </button>
-        <button type="button" onClick={() => setMode("buyer")} disabled={!!current?.avito_chat_id}
-          title={current?.avito_chat_id ? "Тест недоступен для чата Авито. Создайте локальный чат без привязки." : "Тестовое сообщение от покупателя"}
-          className={`px-3.5 py-1.5 rounded-full text-xs transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${mode === "buyer" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
-          Покупатель (тест)
-        </button>
-        <button type="button" onClick={() => void toggleAutopilot()}
-          title="Автопилот: ответы ИИ уходят покупателям в Авито автоматически. Выключите — ответы будут сохраняться черновиками для вашей проверки. Хранится в настройках, действует для всех чатов."
-          aria-label="Остановить/включить автопилот ИИ"
-          className={`ml-auto px-3.5 py-1.5 rounded-full text-xs transition-colors flex items-center gap-1.5 ${autopilot === true ? "bg-[#0F2B1D] text-[#00D26A] border border-[#1E4D35]" : autopilot === false ? "bg-[#3A1C1C] text-[#FF6B5E] border border-[#5A2E2E]" : "bg-[#2C2C2E] text-[#8E8E93]"}`}>
-          <span className={`w-2 h-2 rounded-full ${autopilot === true ? "bg-[#00D26A]" : autopilot === false ? "bg-[#FF6B5E]" : "bg-[#8E8E93]"}`} />
-          Автопилот {autopilot === null ? "…" : autopilot ? "вкл" : "выкл"}
-        </button>
+        {/* Режим ввода: ручной ответ продавца или тестовое сообщение покупателя.
+            Справа — тумблер автопилота (пункт 6.3): «выкл» = ответы ИИ остаются
+            черновиками и не уходят покупателям в Авито. */}
+        <div className="flex items-center gap-2 pt-2">
+          <button type="button" onClick={() => setMode("seller")}
+            className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "seller" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
+            Я отвечаю
+          </button>
+          <button type="button" onClick={() => setMode("buyer")} disabled={!!current?.avito_chat_id}
+            title={current?.avito_chat_id ? "Тест недоступен для чата Авито. Создайте локальный чат без привязки." : "Тестовое сообщение от покупателя"}
+            className={`px-3.5 py-1.5 rounded-full text-xs transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${mode === "buyer" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
+            Покупатель (тест)
+          </button>
+          <button type="button" onClick={() => void toggleAutopilot()}
+            title="Автопилот: ответы ИИ уходят покупателям в Авито автоматически. Выключите — ответы будут сохраняться черновиками для вашей проверки. Хранится в настройках, действует для всех чатов."
+            aria-label="Остановить/включить автопилот ИИ"
+            className={`ml-auto px-3.5 py-1.5 rounded-full text-xs transition-colors flex items-center gap-1.5 ${autopilot === true ? "bg-[#0F2B1D] text-[#00D26A] border border-[#1E4D35]" : autopilot === false ? "bg-[#3A1C1C] text-[#FF6B5E] border border-[#5A2E2E]" : "bg-[#2C2C2E] text-[#8E8E93]"}`}>
+            <span className={`w-2 h-2 rounded-full ${autopilot === true ? "bg-[#00D26A]" : autopilot === false ? "bg-[#FF6B5E]" : "bg-[#8E8E93]"}`} />
+            Автопилот {autopilot === null ? "…" : autopilot ? "вкл" : "выкл"}
+          </button>
+        </div>
+        <div className="pt-2 flex items-center gap-2">
+          <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void send(); }}
+            placeholder={mode === "seller" ? "Ваш ответ покупателю…" : "Сообщение от покупателя (тест)…"} className="field rounded-full bg-[#242426] border-none" />
+          <button onClick={() => void send()} disabled={sending || !input.trim()} title="Отправить" aria-label="Отправить"
+            className="w-11 h-11 shrink-0 rounded-full bg-[#A855F7] text-white flex items-center justify-center disabled:opacity-40">
+            {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+          </button>
+        </div>
+        {error && <p className="text-xs text-[#FF6B5E] pt-1.5">{error}</p>}
       </div>
-      <div className="pt-2 flex items-center gap-2">
-        <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void send(); }}
-          placeholder={mode === "seller" ? "Ваш ответ покупателю…" : "Сообщение от покупателя (тест)…"} className="field rounded-full bg-[#242426] border-none" />
-        <button onClick={() => void send()} disabled={sending || !input.trim()} title="Отправить" aria-label="Отправить"
-          className="w-11 h-11 shrink-0 rounded-full bg-[#A855F7] text-white flex items-center justify-center disabled:opacity-40">
-          {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-        </button>
-      </div>
-      {error && <p className="text-xs text-[#FF6B5E] pt-1.5">{error}</p>}
     </div>
   );
 }

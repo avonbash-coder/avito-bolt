@@ -25,8 +25,13 @@ import { corsPreflight, resolveCors } from "../_shared/cors.ts";
  *   - last_message_read → messages[].read > 0 у последнего исходящего.
  *
  * Список чатов читается страницами, чтобы в базу попадали все диалоги,
- * а не только первые 50. Сообщения подтягиваются для свежих чатов; у старых
- * превью берётся из списка, история догружается при открытии диалога.
+ * а не только первые 50. Полная синхронизация ограничена окном
+ * SYNC_CHAT_MAX_AGE_DAYS (по умолчанию 7 дней), чтобы не дёргать Авито и
+ * не забивать базу. Открытие конкретного чата (body.chatId) окно не ограничивает.
+ * avito_chat_id из ignored_chats не импортируется: так удалённые вручную чаты
+ * не возвращаются.
+ * Сообщения подтягиваются для свежих чатов; у старых превью берётся из списка,
+ * история догружается при открытии диалога.
  *
  * Служебные чаты (chat.type / chat_types / context.type = support/system/a2u)
  * не импортируются и не обновляются. Старые строки не удаляются.
@@ -263,10 +268,29 @@ const aiAttempts = new Map<string, number>();
 // поэтому старые диалоги не попадали в базу и список выглядел неполным.
 const CHAT_PAGE_SIZE = 50;
 const MAX_CHAT_PAGES = 40;
+// Полная синхронизация смотрит только свежие чаты, чтобы не дёргать Авито
+// и не забивать базу старой перепиской. Открытие конкретного чата
+// (body.chatId) это окно не ограничивает.
+const DEFAULT_CHAT_SYNC_MAX_AGE_DAYS = 7;
 // Сообщения тянем только для свежих чатов: 394 чата × запрос сообщений
 // не влезают в лимит Авито и таймаут Edge Function. Остальные чаты
 // получают превью из списка, а история догружается при открытии.
 const MESSAGE_SYNC_LIMIT = 50;
+
+function chatSyncMaxAgeDays(): number {
+  const value = Number((Deno.env.get("SYNC_CHAT_MAX_AGE_DAYS") ?? "").trim());
+  return Number.isFinite(value) && value > 0 ? value : DEFAULT_CHAT_SYNC_MAX_AGE_DAYS;
+}
+
+/** Последняя активность чата по данным Авито (мс), null — времени нет. */
+function chatActivityMs(chat: AvitoChat): number | null {
+  let max = 0;
+  for (const value of [chat.last_message?.created, chat.updated, chat.created]) {
+    const ms = createdSortValue(value);
+    if (ms > max) max = ms;
+  }
+  return max > 0 ? max : null;
+}
 
 /**
  * Чат, в котором наш кабинет — покупатель, а не продавец.
@@ -567,9 +591,18 @@ async function avitoGet(token: string, url: string): Promise<{ ok: boolean; stat
   return { ok: res.ok, status: res.status, data };
 }
 
-/** Все чаты кабинета: Авито отдаёт их страницами по 50. */
-async function fetchAllChats(token: string, avitoUserId: number): Promise<AvitoChat[]> {
+/**
+ * Все чаты кабинета: Авито отдаёт их страницами по 50.
+ * cutoffMs — не импортировать чаты старше окна. Для открытия конкретного
+ * чата cutoffMs = null, чтобы история догружалась полностью.
+ */
+async function fetchAllChats(
+  token: string,
+  avitoUserId: number,
+  cutoffMs: number | null,
+): Promise<{ chats: AvitoChat[]; skippedOld: number }> {
   const byId = new Map<string, AvitoChat>();
+  let skippedOld = 0;
   for (let page = 0; page < MAX_CHAT_PAGES; page++) {
     const offset = page * CHAT_PAGE_SIZE;
     const res = await avitoGet(
@@ -581,21 +614,44 @@ async function fetchAllChats(token: string, avitoUserId: number): Promise<AvitoC
     }
     const pageChats = ((res.data as { chats?: AvitoChat[] })?.chats ?? []);
     let added = 0;
+    let pageMaxActivity = 0;
+    let pageHasKnownActivity = false;
     for (const chat of pageChats) {
+      const activity = chatActivityMs(chat);
+      if (activity != null) {
+        pageHasKnownActivity = true;
+        if (activity > pageMaxActivity) pageMaxActivity = activity;
+      }
+      if (cutoffMs != null && (activity == null || activity < cutoffMs)) {
+        skippedOld++;
+        continue;
+      }
       if (chat?.id && !byId.has(chat.id)) {
         byId.set(chat.id, chat);
         added++;
       }
     }
-    console.log("[avito-sync] chats page", { page: page + 1, offset, received: pageChats.length, added, total: byId.size });
+    console.log("[avito-sync] chats page", {
+      page: page + 1,
+      offset,
+      received: pageChats.length,
+      added,
+      skippedOld,
+      total: byId.size,
+    });
     // API без offset вернёт те же 50 чатов — не зацикливаемся.
     if (pageChats.length < CHAT_PAGE_SIZE || added === 0) break;
+    // Авито отдаёт новые чаты первыми. Если вся страница уже старше окна,
+    // следующие страницы тем более не нужны — не тратим лимит запросов.
+    if (cutoffMs != null && pageHasKnownActivity && pageMaxActivity < cutoffMs) break;
   }
-  return [...byId.values()].sort((a, b) =>
-    createdSortValue(b.last_message?.created ?? b.updated) - createdSortValue(a.last_message?.created ?? a.updated)
-  );
+  return {
+    chats: [...byId.values()].sort((a, b) =>
+      createdSortValue(b.last_message?.created ?? b.updated) - createdSortValue(a.last_message?.created ?? a.updated)
+    ),
+    skippedOld,
+  };
 }
-
 async function getAccessToken(clientId: string, clientSecret: string): Promise<string> {
   const res = await fetch("https://api.avito.ru/token", {
     method: "POST",
@@ -676,16 +732,33 @@ Deno.serve(async (req: Request) => {
       .from("settings").select("autopilot_enabled").eq("id", 1).maybeSingle();
     const autopilotEnabled = !settingsError && settingsRow?.autopilot_enabled === true;
 
+    const ignoredIds = new Set<string>();
+    const { data: ignoredRows, error: ignoredError } = await supabase
+      .from("ignored_chats").select("avito_chat_id");
+    if (ignoredError) {
+      console.warn("[avito-sync] ignored_chats unavailable", { message: ignoredError.message });
+    } else {
+      for (const row of ignoredRows ?? []) {
+        if (typeof row.avito_chat_id === "string" && row.avito_chat_id) ignoredIds.add(row.avito_chat_id);
+      }
+    }
+
     let chats: AvitoChat[] = [];
+    let skippedOldChats = 0;
     if (chatIdFilter) {
+      // Точечная догрузка истории: окно 7 дней не применяем.
       const res = await avitoGet(token, `https://api.avito.ru/messenger/v2/accounts/${avitoUserId}/chats/${encodeURIComponent(chatIdFilter)}`);
       chats = res.ok && res.data ? [res.data as AvitoChat] : [{ id: chatIdFilter }];
     } else {
-      chats = await fetchAllChats(token, avitoUserId);
+      const fetched = await fetchAllChats(token, avitoUserId, Date.now() - chatSyncMaxAgeDays() * 86400000);
+      chats = fetched.chats;
+      skippedOldChats = fetched.skippedOld;
     }
 
     console.log("[avito-sync] start", {
       chats: chats.length,
+      syncMaxAgeDays: chatIdFilter ? null : chatSyncMaxAgeDays(),
+      skippedOldChats,
       autopilotEnabled,
       settingsOk: !settingsError,
       chatFilter: chatIdFilter ?? null,
@@ -696,10 +769,17 @@ Deno.serve(async (req: Request) => {
     let skippedNoId = 0;
     let skippedServiceChats = 0;
     let skippedBuyerChats = 0;
+    let skippedIgnoredChats = 0;
     let aiReplies = 0;
     let aiErrors = 0;
 
     for (const [chatIndex, chat] of chats.entries()) {
+      if (ignoredIds.has(chat.id)) {
+        skippedIgnoredChats++;
+        console.log("[avito-sync] ignored chat skipped", { avitoChatId: chat.id });
+        continue;
+      }
+
       if (isServiceChat(chat)) {
         skippedServiceChats++;
         console.log("[avito-sync] service chat skipped", {
@@ -954,6 +1034,8 @@ Deno.serve(async (req: Request) => {
       skippedMessagesNoId: skippedNoId,
       skippedServiceChats,
       skippedBuyerChats,
+      skippedIgnoredChats,
+      skippedOldChats,
       aiReplies,
       aiErrors,
     }, 200, corsHeaders);

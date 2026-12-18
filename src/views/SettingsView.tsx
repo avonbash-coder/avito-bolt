@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Activity, Bot, CheckCircle2, KeyRound, Loader2, Pencil, Plus, Save, ShieldCheck, Star, Store, Trash2 } from "lucide-react";
-import { aiKeysActivate, aiKeysCheck, aiKeysCreate, aiKeysDelete, aiKeysList, aiKeysUpdate, getSettings, saveSettings, avitoApi, runAiTool, ApiError } from "@/lib/api";
+import { aiKeysActivate, aiKeysCheck, aiKeysCreate, aiKeysDelete, aiKeysList, aiKeysUpdate, getSettings, saveSettings, avitoApi, runAiTool, cleanupChats, listIgnoredChats, restoreChat, type IgnoredChat, ApiError } from "@/lib/api";
 import type { AiKeyRecord, AiKeyStatus, Settings } from "@/lib/db";
 import { Button } from "@/components/ui";
 
@@ -328,6 +328,10 @@ function SettingsView() {
   const [showAiDetails, setShowAiDetails] = useState(false);
   const [avitoLog, setAvitoLog] = useState<string[]>([]);
   const [avito2Log, setAvito2Log] = useState<string[]>([]);
+  const [chatCleanupBusy, setChatCleanupBusy] = useState(false);
+  const [chatCleanupMessage, setChatCleanupMessage] = useState("");
+  const [ignoredChats, setIgnoredChats] = useState<IgnoredChat[]>([]);
+  const [ignoredBusy, setIgnoredBusy] = useState(false);
 
   useEffect(() => {
     getSettings()
@@ -441,6 +445,48 @@ function SettingsView() {
     }
   }
 
+  async function cleanupOldChats() {
+    if (!window.confirm("Удалить импортированные чаты старше 90 дней? Связанные с ними лиды тоже будут удалены. База знаний ИИ останется.")) return;
+    setChatCleanupBusy(true);
+    setChatCleanupMessage("");
+    setError("");
+    try {
+      const result = await cleanupChats(90);
+      setChatCleanupMessage(`Удалено чатов: ${result.data?.deleted ?? 0}. Связанные лиды удалены.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось очистить старые чаты");
+    } finally {
+      setChatCleanupBusy(false);
+    }
+  }
+
+  async function loadIgnoredChats() {
+    setIgnoredBusy(true);
+    setError("");
+    try {
+      const result = await listIgnoredChats();
+      setIgnoredChats(result.data?.items ?? []);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось загрузить удалённые чаты");
+    } finally {
+      setIgnoredBusy(false);
+    }
+  }
+
+  async function restoreIgnoredChat(avitoChatId: string) {
+    setIgnoredBusy(true);
+    setError("");
+    try {
+      await restoreChat(avitoChatId);
+      setIgnoredChats((prev) => prev.filter((item) => item.avito_chat_id !== avitoChatId));
+      setChatCleanupMessage("Пометка снята. Чат вернётся при следующей синхронизации, если он не старше 7 дней.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось вернуть чат");
+    } finally {
+      setIgnoredBusy(false);
+    }
+  }
+
   return (
     <div className="max-w-2xl mx-auto space-y-6">
       <div>
@@ -544,6 +590,43 @@ function SettingsView() {
         <p className="text-xs text-[#8E8E93]">Ключи второго кабинета лежат в секретах AVITO2_CLIENT_ID, AVITO2_CLIENT_SECRET, AVITO2_USER_ID. Используются ТОЛЬКО для анализа спроса (раздел «Аналитика спроса»): объявления, чаты и заказы работают от основного кабинета.</p>
         <Button variant="primary" onClick={() => checkAvito(true)} disabled={checking === "avito2"}>{checking === "avito2" ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <KeyRound className="w-4 h-4 inline mr-2" />}{checking === "avito2" ? "Проверка…" : "Проверить кабинет аналитики"}</Button>
         {avito2Log.length > 0 && <div className="text-sm space-y-1">{avito2Log.map((line) => <p key={line} className={line.startsWith("✅") ? "text-[#00D26A]" : line.startsWith("❌") ? "text-[#FF6B5E]" : "text-[#8E8E93] text-xs"}>{line}</p>)}</div>}
+      </div>
+
+      <div className="bg-[#1C1C1E] rounded-2xl p-6 space-y-4">
+        <div className="flex items-center gap-2 text-[#A855F7]">
+          <Trash2 className="w-5 h-5" />
+          <h3 className="font-medium text-white">Чаты и хранение</h3>
+        </div>
+        <p className="text-xs text-[#8E8E93]">
+          Полная синхронизация — последние 7 дней. В базе чаты хранятся до 90 дней.
+          При удалении чата удаляются его сообщения и связанные лиды; база знаний ИИ остаётся.
+          Удалённые вручную чаты не импортируются снова.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="danger" onClick={cleanupOldChats} disabled={chatCleanupBusy}>
+            {chatCleanupBusy ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <Trash2 className="w-4 h-4 inline mr-2" />}
+            Удалить чаты старше 90 дней
+          </Button>
+          <Button variant="secondary" onClick={loadIgnoredChats} disabled={ignoredBusy}>
+            {ignoredBusy ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <Trash2 className="w-4 h-4 inline mr-2" />}
+            Показать удалённые ({ignoredChats.length})
+          </Button>
+        </div>
+        {chatCleanupMessage && <p className="text-xs text-[#00D26A]">{chatCleanupMessage}</p>}
+        {ignoredChats.length > 0 && (
+          <div className="space-y-2">
+            {ignoredChats.map((item) => (
+              <div key={item.avito_chat_id} className="flex items-center justify-between gap-3 bg-[#2C2C2E] rounded-lg px-3 py-2">
+                <div className="min-w-0">
+                  <p className="text-xs text-white truncate">avito_chat_id: {item.avito_chat_id}</p>
+                  <p className="text-[10px] text-[#8E8E93]">{new Date(item.ignored_at).toLocaleString("ru-RU")}</p>
+                </div>
+                <button onClick={() => void restoreIgnoredChat(item.avito_chat_id)} disabled={ignoredBusy}
+                  className="text-xs text-[#A855F7] shrink-0">Вернуть</button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="bg-[#1C1C1E] rounded-2xl p-6 space-y-4">

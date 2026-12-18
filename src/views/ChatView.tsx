@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCheck, ChevronLeft, Loader2, MoreVertical, Package, Plus, RefreshCw, ScanSearch, Search, Send, Sparkles, StickyNote, Trash2, X } from "lucide-react";
 import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate, type WaitlistKind } from "@/lib/db";
-import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT, scanWaitlist, type WaitlistCandidate } from "@/lib/api";
+import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT, scanWaitlist, deleteChat as deleteChatRequest, type WaitlistCandidate } from "@/lib/api";
 import { playEscalationSound, playNotificationSound } from "@/lib/sound";
 import { registerBackHandler } from "@/lib/back";
 import { OPEN_CHAT_EVENT, takePendingChat } from "@/lib/nav";
@@ -621,10 +621,19 @@ function ChatView() {
   }
 
   async function deleteChat(current: Chat) {
-    if (!window.confirm("Удалить диалог?")) return;
-    await supabase.from("chats").delete().eq("id", current.id);
-    setActiveId(null);
-    void refresh();
+    if (!window.confirm("Удалить диалог из приложения? Сообщения и связанные лиды будут удалены. В Авито переписка останется.")) return;
+    setError("");
+    try {
+      const result = await deleteChatRequest(current.id);
+      if (result.data?.deleted === false) {
+        setError(result.data.reason === "not_found" ? "Чат уже удалён." : "Не удалось удалить чат.");
+        return;
+      }
+      setActiveId(null);
+      void refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось удалить чат");
+    }
   }
 
   // Сохранение пары «вопрос — ответ» в базу знаний: только через Edge-функцию

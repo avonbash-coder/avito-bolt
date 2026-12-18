@@ -83,6 +83,8 @@ export type AvitoSyncResult = {
   skippedMessagesNoId?: number;
   skippedServiceChats?: number;
   skippedBuyerChats?: number;
+  skippedIgnoredChats?: number;
+  skippedOldChats?: number;
   aiReplies?: number;
   aiErrors?: number;
 };
@@ -119,6 +121,30 @@ export async function syncAvito(chatId?: string): Promise<AvitoSyncResult> {
 }
 export function runAiTool(task: string, params: Record<string, unknown>) { return callFn<{ result: string; model?: string; endpoint?: string }>("ai-tools", { task, params }); }
 export function avitoApi<T = unknown>(action: string, payload: Record<string, unknown> = {}) { return callFn<{ data?: T; orders?: T }>("avito-api", { action, ...payload }); }
+
+/** Удаление чата из приложения: связанные лиды и сообщения удаляются,
+ *  avito_chat_id попадает в ignored_chats и больше не импортируется. */
+export function deleteChat(chatId: string) {
+  return callFn<{ data?: { deleted: boolean; ignored: boolean; deletedLeads?: number; reason?: string } }>(
+    "avito-api",
+    { action: "deleteChat", chatId },
+  );
+}
+
+/** Удаление импортированных чатов старше N дней. Лиды, привязанные к ним, тоже удаляются. */
+export function cleanupChats(days = 90) {
+  return callFn<{ data?: { deleted: number; days: number } }>("avito-api", { action: "cleanupChats", days });
+}
+
+export type IgnoredChat = { avito_chat_id: string; ignored_at: string };
+
+export function listIgnoredChats() {
+  return callFn<{ data?: { items?: IgnoredChat[] } }>("avito-api", { action: "ignoredChats" });
+}
+
+export function restoreChat(avitoChatId: string) {
+  return callFn<{ data?: { restored: boolean } }>("avito-api", { action: "restoreChat", avitoChatId });
+}
 
 /**
  * Ручной ответ продавца покупателю (пункт 6.1): реальная отправка в Авито

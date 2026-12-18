@@ -566,6 +566,60 @@ async function dispatchSendMessage(
   return jsonResponse({ data: { sent: true, avitoMessageId, messageId, duplicate } }, 200, cors);
 }
 
+/** Локальные действия с чатами: не требуют токена Авито. */
+async function dispatchChatAdmin(
+  supabase: SupabaseClient,
+  body: Body,
+  cors: Headers,
+): Promise<Response> {
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  if (body.action === "deleteChat") {
+    const input = String(body.chatId ?? "").trim();
+    if (!input) return jsonResponse({ error: "Не указан идентификатор чата (chatId)." }, 400, cors);
+
+    let localId = uuidRe.test(input) ? input : null;
+    if (!localId) {
+      const { data: found } = await supabase
+        .from("chats").select("id").eq("avito_chat_id", input).maybeSingle();
+      localId = found?.id ?? null;
+    }
+    if (!localId) return jsonResponse({ error: "Чат не найден." }, 404, cors);
+
+    const { data, error } = await supabase.rpc("rpc_delete_chat", { p_chat_id: localId });
+    if (error) throw new Error(error.message);
+    return jsonResponse({ data }, 200, cors);
+  }
+
+  if (body.action === "cleanupChats") {
+    const raw = Number(body.days ?? 90);
+    const days = Number.isFinite(raw) ? Math.min(3650, Math.max(1, Math.round(raw))) : 90;
+    const { data, error } = await supabase.rpc("rpc_cleanup_old_chats", { p_days: days });
+    if (error) throw new Error(error.message);
+    return jsonResponse({ data: { deleted: Number(data) || 0, days } }, 200, cors);
+  }
+
+  if (body.action === "ignoredChats") {
+    const { data, error } = await supabase
+      .from("ignored_chats")
+      .select("avito_chat_id, ignored_at")
+      .order("ignored_at", { ascending: false })
+      .limit(500);
+    if (error) throw new Error(error.message);
+    return jsonResponse({ data: { items: data ?? [] } }, 200, cors);
+  }
+
+  if (body.action === "restoreChat") {
+    const avitoChatId = String(body.avitoChatId ?? "").trim();
+    if (!avitoChatId) return jsonResponse({ error: "Не указан avitoChatId." }, 400, cors);
+    const { data, error } = await supabase.rpc("rpc_restore_chat", { p_avito_chat_id: avitoChatId });
+    if (error) throw new Error(error.message);
+    return jsonResponse({ data: { restored: data === true } }, 200, cors);
+  }
+
+  return jsonResponse({ error: "Неизвестное действие с чатами." }, 400, cors);
+}
+
 async function dispatch(ctx: { token: string; key: string }, body: Body, fallbackUserId: string, supabase: SupabaseClient): Promise<unknown> {
   const { token, key } = ctx;
   const second = body.second === true;
@@ -696,6 +750,16 @@ Deno.serve(async (req: Request) => {
 
   try {
     const body: Body = await req.json().catch(() => ({}));
+
+    // Удаление/очистка чатов работают только с базой и не требуют ключей Авито.
+    const chatAdminActions = new Set(["deleteChat", "cleanupChats", "ignoredChats", "restoreChat"]);
+    if (chatAdminActions.has(String(body.action ?? ""))) {
+      const admin = createClient(
+        Deno.env.get("SUPABASE_URL")!,
+        Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+      );
+      return await dispatchChatAdmin(admin, body, corsHeaders);
+    }
 
     const second = body.second === true;
     const key = second ? "cabinet2" : "cabinet1";

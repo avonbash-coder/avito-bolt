@@ -81,6 +81,7 @@ export type AvitoSyncResult = {
   importedChats: number;
   importedMessages: number;
   skippedServiceChats?: number;
+  skippedBuyerChats?: number;
   aiReplies?: number;
   aiErrors?: number;
 };

@@ -268,6 +268,16 @@ const MAX_CHAT_PAGES = 40;
 // получают превью из списка, а история догружается при открытии.
 const MESSAGE_SYNC_LIMIT = 50;
 
+/**
+ * Чат, в котором наш кабинет — покупатель, а не продавец.
+ * context.value.user_id — владелец объявления (продавец). Если он не совпадает
+ * с нашим user id, диалог не относится к кабинету продавца и в «Чаты» не попадает.
+ */
+function isBuyerSideChat(chat: AvitoChat, accountId: number): boolean {
+  const sellerId = Number(chat.context?.value?.user_id);
+  return Number.isFinite(sellerId) && sellerId > 0 && sellerId !== accountId;
+}
+
 /** Служебный чат только по полям API, без эвристик по имени. */
 function isServiceChat(chat: AvitoChat): boolean {
   const types: string[] = [];
@@ -575,6 +585,7 @@ Deno.serve(async (req: Request) => {
     let importedChats = 0;
     let importedMessages = 0;
     let skippedServiceChats = 0;
+    let skippedBuyerChats = 0;
     let aiReplies = 0;
     let aiErrors = 0;
 
@@ -584,6 +595,16 @@ Deno.serve(async (req: Request) => {
         console.log("[avito-sync] service chat skipped", {
           avitoChatId: chat.id,
           chatType: chat.type ?? null,
+        });
+        continue;
+      }
+
+      if (isBuyerSideChat(chat, avitoUserId)) {
+        skippedBuyerChats++;
+        console.log("[avito-sync] buyer-side chat skipped", {
+          avitoChatId: chat.id,
+          itemSellerId: chat.context?.value?.user_id ?? null,
+          accountId: avitoUserId,
         });
         continue;
       }
@@ -800,6 +821,7 @@ Deno.serve(async (req: Request) => {
       importedChats,
       importedMessages,
       skippedServiceChats,
+      skippedBuyerChats,
       aiReplies,
       aiErrors,
     }, 200, corsHeaders);

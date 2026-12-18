@@ -10,7 +10,6 @@ import ListingsView from "@/views/ListingsView";
 import AiHubView from "@/views/AiHubView";
 import KnowledgeView from "@/views/KnowledgeView";
 import LeadsView from "@/views/LeadsView";
-import MessagesView from "@/views/MessagesView";
 import OrdersView from "@/views/OrdersView";
 import DemandView from "@/views/DemandView";
 import StatsView from "@/views/StatsView";
@@ -40,7 +39,6 @@ const menuGroups: { title: string; items: MenuItem[] }[] = [
       { id: "listings", label: "Мои объявления", icon: LayoutDashboard },
       { id: "manage", label: "Работа с объявлениями", icon: ClipboardList },
       { id: "chat", label: "Сообщения с ИИ", icon: MessageSquareText },
-      { id: "messages", label: "Все сообщения", icon: MessageCircle },
       { id: "orders", label: "Заказы и заявки", icon: PackageOpen },
       { id: "leads", label: "Лиды (заявки покупателей)", icon: UserCheck },
       { id: "waitlist", label: "Лист ожидания", icon: Users2 },
@@ -87,7 +85,6 @@ function tabView(id: string, onOpenProducts?: () => void): () => JSX.Element {
     case "manage": return ListingsView;
     case "products": return ProductsView;
     case "chat": return ChatView;
-    case "messages": return MessagesView;
     case "orders": return OrdersView;
     case "leads": return () => <LeadsView onOpenProducts={onOpenProducts} />;
     case "waitlist": return WaitlistView;
@@ -339,6 +336,20 @@ function App() {
   const [menuItem, setMenuItem] = useState<string | null>(null);
   const [unread, setUnread] = useState(0);
   const navDepth = useRef(0);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const scrollPositions = useRef<Record<string, number>>({});
+  const viewKey = `${tab}:${menuItem ?? ""}`;
+
+  // Возврат с объявления или из другой вкладки — на то же место прокрутки.
+  useEffect(() => {
+    const el = mainRef.current;
+    if (!el) return;
+    const positions = scrollPositions.current;
+    el.scrollTop = positions[viewKey] ?? 0;
+    return () => {
+      positions[viewKey] = el.scrollTop;
+    };
+  }, [viewKey]);
 
   // Каждый внутриэкранный переход — отдельная запись history, чтобы системная
   // кнопка «Назад» на Android возвращала на предыдущий экран, а не закрывала APK.
@@ -554,7 +565,7 @@ function App() {
     <div className="min-h-screen bg-black text-white flex justify-center">
       <div className="status-bar-fill" />
       <div className="w-full max-w-md flex flex-col min-h-screen relative">
-        <main className={`flex-1 overflow-y-auto p-4 app-main${menuItem ? " app-main-with-header" : ""}`}>
+        <main ref={mainRef} className={`flex-1 overflow-y-auto p-4 app-main${menuItem ? " app-main-with-header" : ""}`}>
           {menuItem ? (() => { const View = tabView(menuItem, () => openMenu("products")); return <View />; })()
             : tab === "home" ? <HomeScreen onOpenChats={() => selectTab("chats")} onOpen={openMenu} />
             : tab === "chats" ? <ChatView />

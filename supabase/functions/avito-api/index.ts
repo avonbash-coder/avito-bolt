@@ -586,7 +586,15 @@ async function dispatchChatAdmin(
     }
     if (!localId) return jsonResponse({ error: "Чат не найден." }, 404, cors);
 
-    const { data, error } = await supabase.rpc("rpc_delete_chat", { p_chat_id: localId });
+    const { data, error } = await supabase.rpc("rpc_trash_chat", { p_chat_id: localId, p_reason: "manual" });
+    if (error) throw new Error(error.message);
+    return jsonResponse({ data: { ...(data ?? {}), deleted: true, ignored: false } }, 200, cors);
+  }
+
+  if (body.action === "purgeChat") {
+    const chatId = String(body.chatId ?? "").trim();
+    if (!uuidRe.test(chatId)) return jsonResponse({ error: "Не указан идентификатор чата (chatId)." }, 400, cors);
+    const { data, error } = await supabase.rpc("rpc_purge_chat", { p_chat_id: chatId });
     if (error) throw new Error(error.message);
     return jsonResponse({ data }, 200, cors);
   }
@@ -596,7 +604,8 @@ async function dispatchChatAdmin(
     const days = Number.isFinite(raw) ? Math.min(3650, Math.max(1, Math.round(raw))) : 90;
     const { data, error } = await supabase.rpc("rpc_cleanup_old_chats", { p_days: days });
     if (error) throw new Error(error.message);
-    return jsonResponse({ data: { deleted: Number(data) || 0, days } }, 200, cors);
+    const trashed = Number(data) || 0;
+    return jsonResponse({ data: { deleted: trashed, trashed, days } }, 200, cors);
   }
 
   if (body.action === "ignoredChats") {
@@ -610,9 +619,16 @@ async function dispatchChatAdmin(
   }
 
   if (body.action === "restoreChat") {
+    const chatId = String(body.chatId ?? "").trim();
+    if (chatId) {
+      if (!uuidRe.test(chatId)) return jsonResponse({ error: "Некорректный chatId." }, 400, cors);
+      const { data, error } = await supabase.rpc("rpc_restore_chat", { p_chat_id: chatId });
+      if (error) throw new Error(error.message);
+      return jsonResponse({ data: { restored: data === true } }, 200, cors);
+    }
     const avitoChatId = String(body.avitoChatId ?? "").trim();
-    if (!avitoChatId) return jsonResponse({ error: "Не указан avitoChatId." }, 400, cors);
-    const { data, error } = await supabase.rpc("rpc_restore_chat", { p_avito_chat_id: avitoChatId });
+    if (!avitoChatId) return jsonResponse({ error: "Не указан chatId или avitoChatId." }, 400, cors);
+    const { data, error } = await supabase.rpc("rpc_restore_ignored_chat", { p_avito_chat_id: avitoChatId });
     if (error) throw new Error(error.message);
     return jsonResponse({ data: { restored: data === true } }, 200, cors);
   }
@@ -752,7 +768,7 @@ Deno.serve(async (req: Request) => {
     const body: Body = await req.json().catch(() => ({}));
 
     // Удаление/очистка чатов работают только с базой и не требуют ключей Авито.
-    const chatAdminActions = new Set(["deleteChat", "cleanupChats", "ignoredChats", "restoreChat"]);
+    const chatAdminActions = new Set(["deleteChat", "purgeChat", "cleanupChats", "ignoredChats", "restoreChat"]);
     if (chatAdminActions.has(String(body.action ?? ""))) {
       const admin = createClient(
         Deno.env.get("SUPABASE_URL")!,

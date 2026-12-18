@@ -279,6 +279,7 @@ function ChatView() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
+  const [inputFocused, setInputFocused] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [syncing, setSyncing] = useState(false);
@@ -630,18 +631,18 @@ function ChatView() {
   }
 
   async function deleteChat(current: Chat) {
-    if (!window.confirm("Удалить диалог из приложения? Сообщения и связанные лиды будут удалены. В Авито переписка останется.")) return;
+    if (!window.confirm("Переместить диалог в корзину? Сообщения и связанные лиды сохранятся, чат можно будет вернуть. В Авито переписка останется.")) return;
     setError("");
     try {
       const result = await deleteChatRequest(current.id);
       if (result.data?.deleted === false) {
-        setError(result.data.reason === "not_found" ? "Чат уже удалён." : "Не удалось удалить чат.");
+        setError(result.data.reason === "not_found" ? "Чат не найден." : "Не удалось переместить чат в корзину.");
         return;
       }
       setActiveId(null);
       void refresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Не удалось удалить чат");
+      setError(e instanceof Error ? e.message : "Не удалось переместить чат в корзину");
     }
   }
 
@@ -718,9 +719,10 @@ function ChatView() {
   const escalated = buyerTrigger || lowConfidence || escalatedNow;
 
   // ============ Список диалогов ============
-  if (!current) {
-    return (
-      <div className="space-y-3">
+  // Список остаётся смонтированным под полноэкранным диалогом, чтобы
+  // прокрутка не сбрасывалась при открытии чата и возврате.
+  const listView = (
+    <div className="space-y-3">
         {/* Верхняя строка: поиск по сообщениям + обновление из Авито + меню */}
         <div className="flex items-center gap-2">
           <div className="relative flex-1 min-w-0">
@@ -858,15 +860,16 @@ function ChatView() {
           onClose={() => setScanOpen(false)}
         />
       </div>
-    );
-  }
+  );
+
+  if (!current) return <>{listView}</>;
 
   // ============ Открытый диалог: на всю ширину ============
   const currentProduct = current.product_id ? products.find((p) => p.id === current.product_id) : undefined;
   const headerTitle = current.item_title || currentProduct?.name || "";
   const headerPrice = current.price ?? currentProduct?.base_price ?? null;
   const headerImage = current.item_image_url || null;
-  return (
+  const detailView = (
     <div
       className="fixed inset-0 z-50 mx-auto flex w-full max-w-md flex-col bg-black"
       style={{ paddingTop: "var(--safe-top)", paddingBottom: "var(--safe-bottom)" }}
@@ -889,21 +892,23 @@ function ChatView() {
           <option value="lead">Лид</option>
           <option value="closed">Закрыт</option>
         </select>
-        <button onClick={() => void deleteChat(current)} className="text-[#8E8E93] hover:text-[#FF3B30] shrink-0" title="Удалить диалог" aria-label="Удалить диалог">
+        <button onClick={() => void deleteChat(current)} className="text-[#8E8E93] hover:text-[#FF3B30] shrink-0" title="Переместить в корзину" aria-label="Переместить в корзину">
           <Trash2 className="w-4 h-4" />
         </button>
       </div>
 
       {(headerTitle || headerPrice != null) && (
-        <div className="mx-3 my-2 flex items-center gap-3 rounded-xl bg-[#1C1C1E] p-2.5 shrink-0">
-          {headerImage ? (
-            <img src={headerImage} alt="" className="w-12 h-12 rounded-lg object-cover shrink-0" />
-          ) : (
-            <div className="w-12 h-12 rounded-lg bg-[#2C2C2E] shrink-0" />
-          )}
-          <div className="min-w-0">
-            {headerTitle && <p className="text-sm text-white line-clamp-2">{headerTitle}</p>}
-            {headerPrice != null && <p className="text-[13px] text-[#8E8E93] mt-0.5">{Number(headerPrice).toLocaleString("ru-RU")} ₽</p>}
+        <div className={`overflow-hidden transition-all duration-200 ${inputFocused ? "max-h-0 opacity-0" : "max-h-24 opacity-100"}`}>
+          <div className="mx-3 my-2 flex items-center gap-3 rounded-xl bg-[#1C1C1E] p-2.5 shrink-0">
+            {headerImage ? (
+              <img src={headerImage} alt="" className="w-12 h-12 rounded-lg object-cover shrink-0" />
+            ) : (
+              <div className="w-12 h-12 rounded-lg bg-[#2C2C2E] shrink-0" />
+            )}
+            <div className="min-w-0">
+              {headerTitle && <p className="text-sm text-white line-clamp-2">{headerTitle}</p>}
+              {headerPrice != null && <p className="text-[13px] text-[#8E8E93] mt-0.5">{Number(headerPrice).toLocaleString("ru-RU")} ₽</p>}
+            </div>
           </div>
         </div>
       )}
@@ -1006,6 +1011,8 @@ function ChatView() {
         <div className="pt-2 flex items-end gap-2">
           <textarea ref={inputRef} value={input} rows={1}
             onChange={(e) => setInput(e.target.value)}
+            onFocus={() => setInputFocused(true)}
+            onBlur={() => setInputFocused(false)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void send(); } }}
             placeholder={mode === "seller" ? "Ваш ответ покупателю…" : "Сообщение от покупателя (тест)…"}
             className="field flex-1 rounded-2xl bg-[#242426] border-none resize-none max-h-32 min-h-[44px] leading-5" />
@@ -1017,6 +1024,13 @@ function ChatView() {
         {error && <p className="text-xs text-[#FF6B5E] pt-1.5">{error}</p>}
       </div>
     </div>
+  );
+
+  return (
+    <>
+      {listView}
+      {detailView}
+    </>
   );
 }
 export default ChatView;

@@ -35,6 +35,8 @@ export type Chat = {
   unread_count?: number | null;
   buyer_online?: boolean | null;
   last_message_read?: boolean | null;
+  deleted_at?: string | null;
+  deleted_reason?: string | null;
   created_at: string;
   updated_at: string;
 };

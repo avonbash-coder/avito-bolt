@@ -811,7 +811,7 @@ Deno.serve(async (req: Request) => {
 
       const { data: foundChat } = await supabase
         .from("chats")
-        .select("id, buyer_name, item_title, status")
+        .select("id, buyer_name, item_title, status, deleted_at")
         .eq("avito_chat_id", avitoChatId)
         .maybeSingle();
 
@@ -832,7 +832,7 @@ Deno.serve(async (req: Request) => {
             buyer_online: initialMetadata.buyerOnline,
             last_message_read: initialMetadata.lastMessageRead,
           })
-          .select("id, buyer_name, item_title, status")
+          .select("id, buyer_name, item_title, status, deleted_at")
           .maybeSingle();
         if (error) throw new Error(error.message);
         localChat = created;
@@ -862,6 +862,14 @@ Deno.serve(async (req: Request) => {
         : chat.last_message && !isSystemMessage(chat.last_message, participantIds)
           ? chat.last_message
           : null;
+
+      // Покупатель написал в чат из корзины — возвращаем его в список.
+      const deletedAtMs = foundChat?.deleted_at ? Date.parse(foundChat.deleted_at) : 0;
+      const restoreFromTrash = Boolean(
+        foundChat?.deleted_at
+        && realLastMsg?.direction === "in"
+        && createdSortValue(realLastMsg.created) > deletedAtMs,
+      );
 
       // «Требует ответа»: последнее входящее без отправленного ответа.
       // Черновик/ошибка — это не ответ: бейдж сохраняем, ai-chat не дублируем.
@@ -1001,6 +1009,7 @@ Deno.serve(async (req: Request) => {
         buyer_avatar_url: metadata.buyerAvatarUrl,
         buyer_online: metadata.buyerOnline,
         updated_at: new Date().toISOString(),
+        ...(restoreFromTrash ? { deleted_at: null, deleted_reason: null } : {}),
         // При сбое messages не обнуляем превью, счётчик и статус прочтения.
         ...(messagesAvailable || chat.last_message ? {
           last_message_text: metadata.lastMessageText,

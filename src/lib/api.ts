@@ -122,18 +122,42 @@ export async function syncAvito(chatId?: string): Promise<AvitoSyncResult> {
 export function runAiTool(task: string, params: Record<string, unknown>) { return callFn<{ result: string; model?: string; endpoint?: string }>("ai-tools", { task, params }); }
 export function avitoApi<T = unknown>(action: string, payload: Record<string, unknown> = {}) { return callFn<{ data?: T; orders?: T }>("avito-api", { action, ...payload }); }
 
-/** Удаление чата из приложения: связанные лиды и сообщения удаляются,
- *  avito_chat_id попадает в ignored_chats и больше не импортируется. */
+/** Перемещение чата в корзину. Сообщения, объявление и лиды сохраняются. */
 export function deleteChat(chatId: string) {
-  return callFn<{ data?: { deleted: boolean; ignored: boolean; deletedLeads?: number; reason?: string } }>(
+  return callFn<{ data?: { deleted?: boolean; trashed?: boolean; ignored?: boolean; reason?: string } }>(
     "avito-api",
     { action: "deleteChat", chatId },
   );
 }
 
-/** Удаление импортированных чатов старше N дней. Лиды, привязанные к ним, тоже удаляются. */
+/** Корзина: чаты с deleted_at, включая объявление и последнее сообщение. */
+export async function loadTrash(): Promise<Chat[]> {
+  const { data, error } = await supabase
+    .from("chats")
+    .select("*")
+    .not("deleted_at", "is", null)
+    .order("deleted_at", { ascending: false })
+    .limit(500);
+  if (error) throw error;
+  return data ?? [];
+}
+
+/** Вернуть чат из корзины в список чатов. */
+export function restoreTrashedChat(chatId: string) {
+  return callFn<{ data?: { restored: boolean } }>("avito-api", { action: "restoreChat", chatId });
+}
+
+/** Удалить чат из корзины навсегда: чат, сообщения и связанные лиды. */
+export function purgeChat(chatId: string) {
+  return callFn<{ data?: { purged: boolean; deletedLeads?: number; reason?: string } }>(
+    "avito-api",
+    { action: "purgeChat", chatId },
+  );
+}
+
+/** Удаление импортированных чатов старше N дней. Теперь перемещает их в корзину. */
 export function cleanupChats(days = 90) {
-  return callFn<{ data?: { deleted: number; days: number } }>("avito-api", { action: "cleanupChats", days });
+  return callFn<{ data?: { deleted: number; trashed: number; days: number } }>("avito-api", { action: "cleanupChats", days });
 }
 
 export type IgnoredChat = { avito_chat_id: string; ignored_at: string };
@@ -268,6 +292,7 @@ export async function loadChats(): Promise<Chat[]> {
   const { data, error } = await supabase
     .from("chats")
     .select("*")
+    .is("deleted_at", null)
     .order("last_message_at", { ascending: false, nullsFirst: false })
     .order("created_at", { ascending: false })
     .limit(500);

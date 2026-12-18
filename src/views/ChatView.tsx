@@ -643,8 +643,31 @@ function ChatView() {
   }
 
   const current = chats.find((chat) => chat.id === activeId) ?? null;
-  const draftCount = messages.filter((message) => message.status === "draft").length;
-  const visibleMessages = hideDrafts ? messages.filter((message) => message.status !== "draft") : messages;
+  // Старый импорт и повторная синхронизация могли оставить две копии одного
+  // сообщения: assistant/draft и seller/sent. Показываем только sent.
+  const dedupedMessages = (() => {
+    const byKey = new Map<string, Message>();
+    for (const message of messages) {
+      const key = `${message.role === "buyer" ? "in" : "out"}:${message.text.trim().toLowerCase()}:${message.created_at}`;
+      const previous = byKey.get(key);
+      if (!previous || (previous.status !== "sent" && message.status === "sent")) byKey.set(key, message);
+    }
+    return [...byKey.values()];
+  })();
+  // Если после черновика уже есть реальное отправленное сообщение, черновик
+  // устарел: продавец ответил вручную, возможно другим текстом.
+  const lastSentAt = dedupedMessages.reduce(
+    (latest, message) => message.role !== "buyer" && message.status === "sent"
+      ? Math.max(latest, Date.parse(message.created_at) || 0)
+      : latest,
+    0,
+  );
+  const isStaleDraft = (message: Message) =>
+    message.status === "draft" && lastSentAt > 0 && (Date.parse(message.created_at) || 0) < lastSentAt;
+  const draftCount = dedupedMessages.filter((message) => message.status === "draft" && !isStaleDraft(message)).length;
+  const visibleMessages = dedupedMessages.filter((message) =>
+    !isStaleDraft(message) && (!hideDrafts || message.status !== "draft")
+  );
 
   // Диалоги: без внутреннего чата ИИ, фильтр и поиск по имени/товару/сообщению.
   const visibleChats = useMemo(() => {

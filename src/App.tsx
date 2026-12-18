@@ -563,7 +563,7 @@ function App() {
             : <ProfileScreen onOpen={openMenu} />}
         </main>
         {menuItem && (
-          <div className="fixed top-0 left-0 right-0 z-40 max-w-md mx-auto bg-[#1C1C1E] px-4 pb-3 app-header flex items-center gap-3">
+          <div className="fixed left-0 right-0 z-40 max-w-md mx-auto bg-[#1C1C1E] px-4 pb-3 app-header flex items-center gap-3">
             <button onClick={closeMenu} className="text-white text-lg">‹</button>
             <span className="text-sm text-white">{menuGroups.flatMap((g) => g.items).find((i) => i.id === menuItem)?.label ?? ""}</span>
           </div>

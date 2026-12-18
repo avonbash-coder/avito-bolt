@@ -23,6 +23,9 @@ import { llmErrorPayload, sanitizeModel } from "../_shared/llm.ts";
 const HUB_CHAT_NAME = "Z.ai ассистент";
 const MAX_CHATS = 20;
 const MAX_CANDIDATES = 12;
+// Жёсткий фильтр поверх ответа ИИ: эти фразы означают уже совершённую
+// покупку, ожидание посылки или отказ, а не будущую заявку.
+const STOP_QUOTE_RE = /(заказала|заказал|оформила|оформил|оплатила|оплатил|получила|получил|заберу|пероформил|напишу отзыв|пока не актуально|пока не буду|пока отбой|пока отложим|поищу|не подходит|не нравятся|уже купила|не надо|откажусь)/i;
 const MESSAGES_PER_CHAT = 12;
 const BATCH_SIZE = 4;
 
@@ -283,7 +286,7 @@ Deno.serve(async (req: Request) => {
         const reason = String(item.reason ?? "").trim().slice(0, 300);
         const kindRaw = String(item.kind ?? "").trim().toLowerCase().replace("-", "_");
         const kind: CandidateKind = kindRaw === "deferred" || kindRaw === "follow_up" ? kindRaw : "waitlist";
-        if (!quote) continue;
+        if (!quote || STOP_QUOTE_RE.test(quote)) continue;
         const confidenceRaw = Number(item.confidence);
         const confidence = Number.isFinite(confidenceRaw) ? Math.max(0, Math.min(1, confidenceRaw)) : 0.5;
         if (confidence < 0.4) continue;

@@ -37,6 +37,29 @@ body,
   background-color: #000000;
 }
 
+
+/* Главная: поиск остаётся на экране, верхняя строка уезжает под него.
+   Полоса status-bar-fill закрывает прозрачный статус-бар, чтобы контент
+   не просвечивал под часами и батареей. */
+.status-bar-fill {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  height: env(safe-area-inset-top, 0px);
+  background: #000000;
+  pointer-events: none;
+}
+
+.home-search-sticky {
+  position: sticky;
+  top: env(safe-area-inset-top, 0px);
+  z-index: 40;
+  background: #000000;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.65);
+}
+
 .app-header {
   padding-top: calc(env(safe-area-inset-top, 0px) + 0.75rem);
 }

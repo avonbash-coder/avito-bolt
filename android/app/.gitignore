@@ -2,7 +2,5 @@
 /src/main/assets/public
 /src/main/assets/capacitor.config.json
 
-# Иконки/сплэш генерируются при каждой сборке (scripts/generate-app-assets.mjs
-# + @capacitor/assets) — бинарники в git не хранятся
-/src/main/res/mipmap-*/ic_launcher*.png
-/src/main/res/drawable*/splash.png
+# Иконки/сплэш лежат в git, чтобы локальный ./gradlew assembleDebug
+# работал без запуска scripts/generate-app-assets.mjs.

@@ -47,7 +47,7 @@ async function callFn<T>(name: string, body: unknown): Promise<T> {
   return data as T;
 }
 
-export function sendChatMessage(chatId: string, message: string) { return callFn<ChatReplyResult>("ai-chat", { chatId, message }); }
+export function sendChatMessage(chatId: string, message: string, test = false) { return callFn<ChatReplyResult>("ai-chat", { chatId, message, ...(test ? { test: true } : {}) }); }
 /** Обучение ИИ из чата: пара «вопрос покупателя — ручной ответ продавца» пишется
  *  в knowledge_items ТОЛЬКО через Edge-функцию ai-tools (X-App-Secret);
  *  product_id берётся из чата на сервере, не из браузера. */
@@ -63,10 +63,10 @@ export type ChatReplyResult = {
   leadCreated: boolean;
   confidence: number | null;
   escalated: boolean;
-  /** sent — ушло покупателю в Авито; local — тестовый чат; draft — автопилот
-   *  выключен; blocked — стоп-слово/контакты/ссылки (6.2); quiet_hours /
-   *  rate_limited — лимиты этапа 1; failed — сбой Авито; skipped — режим «ИИ». */
-  sendStatus?: "sent" | "local" | "draft" | "blocked" | "quiet_hours" | "rate_limited" | "failed" | "skipped";
+  /** sent — ушло покупателю в Авито; local — тестовый чат; blocked — ИИ
+   *  не уверен или автопилот выключен; quiet_hours / rate_limited — лимиты
+   *  этапа 1; failed — сбой Авито; skipped — режим «ИИ». */
+  sendStatus?: "sent" | "local" | "blocked" | "quiet_hours" | "rate_limited" | "failed" | "skipped";
   /** При sendStatus "quiet_hours" или "rate_limited": секунд до следующей попытки. */
   retry_after_s?: number;
   sent?: boolean;
@@ -80,7 +80,11 @@ export function generateListing(productId: string, variantIds?: string[]) { retu
 export type AvitoSyncResult = {
   importedChats: number;
   importedMessages: number;
+  skippedMessagesNoId?: number;
   skippedServiceChats?: number;
+  skippedBuyerChats?: number;
+  skippedIgnoredChats?: number;
+  skippedOldChats?: number;
   aiReplies?: number;
   aiErrors?: number;
 };
@@ -118,6 +122,54 @@ export async function syncAvito(chatId?: string): Promise<AvitoSyncResult> {
 export function runAiTool(task: string, params: Record<string, unknown>) { return callFn<{ result: string; model?: string; endpoint?: string }>("ai-tools", { task, params }); }
 export function avitoApi<T = unknown>(action: string, payload: Record<string, unknown> = {}) { return callFn<{ data?: T; orders?: T }>("avito-api", { action, ...payload }); }
 
+/** Перемещение чата в корзину. Сообщения, объявление и лиды сохраняются. */
+export function deleteChat(chatId: string) {
+  return callFn<{ data?: { deleted?: boolean; trashed?: boolean; ignored?: boolean; reason?: string } }>(
+    "avito-api",
+    { action: "deleteChat", chatId },
+  );
+}
+
+/** Корзина: чаты с deleted_at, включая объявление и последнее сообщение. */
+export async function loadTrash(): Promise<Chat[]> {
+  const { data, error } = await supabase
+    .from("chats")
+    .select("*")
+    .not("deleted_at", "is", null)
+    .order("deleted_at", { ascending: false })
+    .limit(500);
+  if (error) throw error;
+  return data ?? [];
+}
+
+/** Вернуть чат из корзины в список чатов. */
+export function restoreTrashedChat(chatId: string) {
+  return callFn<{ data?: { restored: boolean } }>("avito-api", { action: "restoreChat", chatId });
+}
+
+/** Удалить чат из корзины навсегда: чат, сообщения и связанные лиды. */
+export function purgeChat(chatId: string) {
+  return callFn<{ data?: { purged: boolean; deletedLeads?: number; reason?: string } }>(
+    "avito-api",
+    { action: "purgeChat", chatId },
+  );
+}
+
+/** Удаление импортированных чатов старше N дней. Теперь перемещает их в корзину. */
+export function cleanupChats(days = 90) {
+  return callFn<{ data?: { deleted: number; trashed: number; days: number } }>("avito-api", { action: "cleanupChats", days });
+}
+
+export type IgnoredChat = { avito_chat_id: string; ignored_at: string };
+
+export function listIgnoredChats() {
+  return callFn<{ data?: { items?: IgnoredChat[] } }>("avito-api", { action: "ignoredChats" });
+}
+
+export function restoreChat(avitoChatId: string) {
+  return callFn<{ data?: { restored: boolean } }>("avito-api", { action: "restoreChat", avitoChatId });
+}
+
 /**
  * Ручной ответ продавца покупателю (пункт 6.1): реальная отправка в Авито
  * через Edge-функцию avito-api (action sendMessage). Сервер сам: проверяет
@@ -126,10 +178,10 @@ export function avitoApi<T = unknown>(action: string, payload: Record<string, un
  * status 'sent') с дедупликацией и гасит needs_attention. При ошибке
  * текст в поле ввода НЕ теряется — ChatView восстанавливает его.
  */
-export async function sendSellerMessage(chatId: string, message: string) {
-  const response = await callFn<{ data?: { sent: boolean; local?: boolean; avitoMessageId?: string | null; messageId?: string | null; duplicate?: boolean } }>(
+export async function sendSellerMessage(chatId: string, message: string, draftMessageId?: string) {
+  const response = await callFn<{ data?: { sent: boolean; local?: boolean; avitoMessageId?: string | null; messageId?: string | null; duplicate?: boolean; pending?: boolean; needsSync?: boolean } }>(
     "avito-api",
-    { action: "sendMessage", chatId, text: message },
+    { action: "sendMessage", chatId, text: message, ...(draftMessageId ? { draftMessageId } : {}) },
   );
   // avito-api отвечает { data: { sent: true, ... } }; без разворота UI
   // показывал «не ушло», хотя сообщение уже было в Авито.
@@ -240,13 +292,17 @@ export async function loadChats(): Promise<Chat[]> {
   const { data, error } = await supabase
     .from("chats")
     .select("*")
+    .is("deleted_at", null)
     .order("last_message_at", { ascending: false, nullsFirst: false })
-    .order("updated_at", { ascending: false })
+    .order("created_at", { ascending: false })
     .limit(500);
   if (error) throw error;
+  // updated_at — время синка, а не активность чата. Сортируем только по
+  // последней активности Авито; чаты без времени уходят в конец.
   return (data ?? []).slice().sort((a, b) => {
-    const at = Date.parse(a.last_message_at ?? a.updated_at ?? "") || 0;
-    const bt = Date.parse(b.last_message_at ?? b.updated_at ?? "") || 0;
-    return bt - at;
+    const at = Date.parse(a.last_message_at ?? "") || 0;
+    const bt = Date.parse(b.last_message_at ?? "") || 0;
+    if (bt !== at) return bt - at;
+    return (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0);
   });
 }

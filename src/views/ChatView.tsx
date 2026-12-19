@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, CheckCheck, ChevronLeft, Loader2, MoreVertical, Package, Plus, RefreshCw, ScanSearch, Search, Send, Sparkles, StickyNote, Trash2, X } from "lucide-react";
+import { AlertTriangle, Check, CheckCheck, ChevronDown, ChevronLeft, Loader2, MoreVertical, Package, Plus, RefreshCw, ScanSearch, Search, Send, Sparkles, StickyNote, Trash2, X } from "lucide-react";
 import { supabase, HUB_CHAT_NAME, type Chat, type Message, type Product, type ReplyTemplate, type WaitlistKind } from "@/lib/db";
-import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT, scanWaitlist, type WaitlistCandidate } from "@/lib/api";
-import { playEscalationSound, playNotificationSound } from "@/lib/sound";
+import { loadChats, loadMessages, saveKnowledge, sendChatMessage, sendSellerMessage, getAutopilot, setAutopilot, syncAvito, AVITO_SYNC_EVENT, scanWaitlist, deleteChat as deleteChatRequest, purgeChat as purgeChatRequest, restoreTrashedChat as restoreTrashedChatRequest, type WaitlistCandidate } from "@/lib/api";
+import { playEscalationSound, playNotificationSound, vibrateNotification } from "@/lib/sound";
 import { registerBackHandler } from "@/lib/back";
 import { OPEN_CHAT_EVENT, takePendingChat } from "@/lib/nav";
 import { Button } from "@/components/ui";
@@ -277,8 +277,10 @@ function ChatView() {
   const [products, setProducts] = useState<Product[]>([]);
   const [templates, setTemplates] = useState<ReplyTemplate[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [activeChat, setActiveChat] = useState<Chat | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
+  const [inputFocused, setInputFocused] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [syncing, setSyncing] = useState(false);
@@ -302,7 +304,9 @@ function ChatView() {
   const [scanAdded, setScanAdded] = useState<Set<string>>(new Set());
   const [scanAddingKey, setScanAddingKey] = useState<string | null>(null);
   const [hideDrafts, setHideDrafts] = useState(false);
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   // Диалоги + последние сообщения по каждому чату (реальные данные из базы).
   const refresh = useCallback(async () => {
@@ -394,17 +398,49 @@ function ChatView() {
       if (item.role === "buyer") {
         void supabase.from("chats").update({ needs_attention: true }).eq("id", activeId);
         playNotificationSound();
+        vibrateNotification();
       }
     }).subscribe();
     return () => { supabase.removeChannel(channel); };
   }, [activeId]);
 
+  useEffect(() => {
+    if (!activeId) return;
+    const beat = () => {
+      void supabase.from("chats").update({ seller_active_at: new Date().toISOString() }).eq("id", activeId);
+    };
+    beat();
+    const timer = window.setInterval(beat, 30_000);
+    return () => window.clearInterval(timer);
+  }, [activeId]);
+
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages, hideDrafts]);
+
+  // Поле ввода растёт под текст, как в Авито, и не обрезает длинную строку.
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+  }, [input, activeId]);
 
   const openChat = useCallback((id: string) => {
     setActiveId(id);
     setMessages([]);
     const chat = chatsRef.current.find((item) => item.id === id);
+    if (chat) {
+      setActiveChat(null);
+    } else {
+      // Чат из корзины: в списке его нет, но переписку можно перечитать.
+      void supabase.from("chats").select("*").eq("id", id).maybeSingle()
+        .then(({ data }) => {
+          if (!data) return;
+          setActiveChat(data as Chat);
+          if (data.avito_chat_id) setMode("seller");
+        })
+        .catch(() => undefined);
+    }
+    if (chat?.avito_chat_id) setMode("seller");
     if (chat?.avito_chat_id && !syncedChatsRef.current.has(id)) {
       syncedChatsRef.current.add(id);
       void syncAvito(chat.avito_chat_id)
@@ -434,6 +470,7 @@ function ChatView() {
 
   const backToList = useCallback(() => {
     setActiveId(null);
+    setActiveChat(null);
     setMessages([]);
     void refresh();
   }, [refresh]);
@@ -545,20 +582,24 @@ function ChatView() {
     setTeachDone("");
     try {
       if (mode === "seller") {
-        const result = await sendSellerMessage(activeId, text);
+        const result = await sendSellerMessage(activeId, text, editingDraftId ?? undefined);
+        setEditingDraftId(null);
         const lastBuyer = messages.filter((m) => m.role === "buyer").slice(-1)[0]?.text ?? "";
         setMessages(await loadMessages(activeId));
         await refresh();
         if (lastBuyer) setTeachPair({ question: lastBuyer, answer: text });
-        if (!result.sent && !result.local) {
+        if (result.pending) {
+          setError("Сообщение уже отправляется. Дождитесь результата.");
+        } else if (!result.sent && !result.local) {
           setError("Сообщение записано в базу, но в Авито не ушло (нет привязки чата). Проверьте чат в Авито.");
         }
       } else {
         try {
-          const result = await sendChatMessage(activeId, text);
+          const result = await sendChatMessage(activeId, text, true);
           if (result.escalated) {
             setEscalatedNow(true);
             playEscalationSound();
+            vibrateNotification();
           }
           if (result.sendError) setError(result.sendError);
           setMessages(await loadMessages(activeId));
@@ -618,10 +659,19 @@ function ChatView() {
   }
 
   async function deleteChat(current: Chat) {
-    if (!window.confirm("Удалить диалог?")) return;
-    await supabase.from("chats").delete().eq("id", current.id);
-    setActiveId(null);
-    void refresh();
+    if (!window.confirm("Переместить диалог в корзину? Сообщения и связанные лиды сохранятся, чат можно будет вернуть. В Авито переписка останется.")) return;
+    setError("");
+    try {
+      const result = await deleteChatRequest(current.id);
+      if (result.data?.deleted === false) {
+        setError(result.data.reason === "not_found" ? "Чат не найден." : "Не удалось переместить чат в корзину.");
+        return;
+      }
+      setActiveId(null);
+      void refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось переместить чат в корзину");
+    }
   }
 
   // Сохранение пары «вопрос — ответ» в базу знаний: только через Edge-функцию
@@ -642,9 +692,65 @@ function ChatView() {
     }
   }
 
-  const current = chats.find((chat) => chat.id === activeId) ?? null;
-  const draftCount = messages.filter((message) => message.status === "draft").length;
-  const visibleMessages = hideDrafts ? messages.filter((message) => message.status !== "draft") : messages;
+  const current = chats.find((chat) => chat.id === activeId) ?? (activeChat?.id === activeId ? activeChat : null);
+
+  async function restoreCurrentChat() {
+    if (!current) return;
+    setError("");
+    try {
+      const result = await restoreTrashedChatRequest(current.id);
+      if (result.data?.restored === false) {
+        setError("Чат уже вернули или он не найден.");
+        return;
+      }
+      setActiveChat(null);
+      await refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось вернуть чат");
+    }
+  }
+
+  async function purgeCurrentChat() {
+    if (!current) return;
+    if (!window.confirm(`Удалить чат с «${current.buyer_name}» навсегда? Сообщения и связанные лиды удалятся из базы.`)) return;
+    setError("");
+    try {
+      const result = await purgeChatRequest(current.id);
+      if (result.data?.purged === false) {
+        setError("Чат не найден.");
+        return;
+      }
+      backToList();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось удалить чат навсегда");
+    }
+  }
+  // Старый импорт и повторная синхронизация могли оставить две копии одного
+  // сообщения: assistant/draft и seller/sent. Показываем только sent.
+  const dedupedMessages = (() => {
+    const byKey = new Map<string, Message>();
+    for (const message of messages) {
+      const key = `${message.role === "buyer" ? "in" : "out"}:${message.text.trim().toLowerCase()}:${message.created_at}`;
+      const previous = byKey.get(key);
+      if (!previous || (previous.status !== "sent" && message.status === "sent")) byKey.set(key, message);
+    }
+    return [...byKey.values()];
+  })();
+  // Если после черновика уже есть реальное отправленное сообщение, черновик
+  // устарел: продавец ответил вручную, возможно другим текстом.
+  const lastSentAt = dedupedMessages.reduce(
+    (latest, message) => message.role !== "buyer" && message.status === "sent"
+      ? Math.max(latest, Date.parse(message.created_at) || 0)
+      : latest,
+    0,
+  );
+  const isStaleDraft = (message: Message) =>
+    message.status === "draft" && lastSentAt > 0 && (Date.parse(message.created_at) || 0) < lastSentAt;
+  const visibleDrafts = dedupedMessages.filter((message) => message.status === "draft" && !isStaleDraft(message));
+  const draftCount = visibleDrafts.length;
+  const visibleMessages = dedupedMessages.filter((message) =>
+    !isStaleDraft(message) && (!hideDrafts || message.status !== "draft")
+  );
 
   // Диалоги: без внутреннего чата ИИ, фильтр и поиск по имени/товару/сообщению.
   const visibleChats = useMemo(() => {
@@ -674,9 +780,10 @@ function ChatView() {
   const escalated = buyerTrigger || lowConfidence || escalatedNow;
 
   // ============ Список диалогов ============
-  if (!current) {
-    return (
-      <div className="space-y-3">
+  // Список остаётся смонтированным под полноэкранным диалогом, чтобы
+  // прокрутка не сбрасывалась при открытии чата и возврате.
+  const listView = (
+    <div className="space-y-3">
         {/* Верхняя строка: поиск по сообщениям + обновление из Авито + меню */}
         <div className="flex items-center gap-2">
           <div className="relative flex-1 min-w-0">
@@ -746,8 +853,8 @@ function ChatView() {
             const lastText = storedPreview || last?.text || "Нет сообщений";
             const time = formatTime(
               storedPreview
-                ? chat.last_message_at ?? last?.at ?? chat.updated_at
-                : last?.at ?? chat.last_message_at ?? chat.updated_at,
+                ? chat.last_message_at ?? last?.at
+                : last?.at ?? chat.last_message_at,
             );
             const isOut = last?.role === "assistant" || last?.role === "seller";
             const unread = Boolean(chat.needs_attention) || (chat.unread_count ?? 0) > 0;
@@ -814,39 +921,90 @@ function ChatView() {
           onClose={() => setScanOpen(false)}
         />
       </div>
-    );
-  }
+  );
+
+  if (!current) return <>{listView}</>;
 
   // ============ Открытый диалог: на всю ширину ============
-  return (
-    <div className="flex flex-col h-[70vh] min-h-[460px]">
-      <div className="flex items-center gap-2 pb-2 border-b border-[#2C2C2E]">
+  const currentProduct = current.product_id ? products.find((p) => p.id === current.product_id) : undefined;
+  const headerTitle = current.item_title || currentProduct?.name || "";
+  const headerPrice = current.price ?? currentProduct?.base_price ?? null;
+  const headerImage = current.item_image_url || null;
+  const detailView = (
+    <div
+      className="fixed inset-0 z-50 mx-auto flex w-full max-w-md flex-col bg-black"
+      style={{ paddingTop: "var(--safe-top)", paddingBottom: "var(--safe-bottom)" }}
+    >
+      <div className="flex items-center gap-2 px-3 pt-2 pb-1 shrink-0">
         <button onClick={backToList} aria-label="Назад" title="Назад"
           className="w-9 h-9 rounded-full flex items-center justify-center text-white hover:bg-[#2C2C2E] shrink-0">
           <ChevronLeft className="w-5 h-5" />
         </button>
-        <div className="w-9 h-9 rounded-full bg-[#2C2C2E] flex items-center justify-center text-sm font-semibold text-[#8E8E93] shrink-0">
-          {current.buyer_name.trim().charAt(0).toUpperCase() || "?"}
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-1 min-w-0">
+            <input key={current.id} defaultValue={current.buyer_name} onBlur={(e) => void renameChat(current, e.target.value)}
+              className="min-w-0 flex-1 text-lg font-bold text-white bg-transparent outline-none border-b border-transparent focus:border-[#A855F7]" />
+            <ChevronDown className="w-4 h-4 text-[#8E8E93] shrink-0" />
+          </div>
+          <p className="text-xs text-[#8E8E93]">{current.buyer_online ? "В сети" : "Покупатель"}</p>
         </div>
-        <input defaultValue={current.buyer_name} onBlur={(e) => void renameChat(current, e.target.value)}
-          className="flex-1 min-w-0 font-semibold text-white bg-transparent outline-none border-b border-transparent focus:border-[#A855F7]" />
-        <select value={current.status} onChange={(e) => void changeStatus(current, e.target.value)} className="field w-auto text-xs" title="Статус диалога">
+        <select value={current.status} onChange={(e) => void changeStatus(current, e.target.value)} className="field w-auto text-[11px] px-2 py-1" title="Статус диалога">
           <option value="active">Активный</option>
           <option value="lead">Лид</option>
           <option value="closed">Закрыт</option>
         </select>
-        <button onClick={() => void deleteChat(current)} className="text-[#8E8E93] hover:text-[#FF3B30] shrink-0" title="Удалить диалог" aria-label="Удалить диалог">
+        <button onClick={() => void deleteChat(current)} className="text-[#8E8E93] hover:text-[#FF3B30] shrink-0" title="Переместить в корзину" aria-label="Переместить в корзину">
           <Trash2 className="w-4 h-4" />
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-1 py-3 space-y-2">
+      {(headerTitle || headerPrice != null) && (
+        <div className={`overflow-hidden transition-all duration-200 ${inputFocused ? "max-h-0 opacity-0" : "max-h-24 opacity-100"}`}>
+          <div className="mx-3 my-2 flex items-center gap-3 rounded-xl bg-[#1C1C1E] p-2.5 shrink-0">
+            {headerImage ? (
+              <img src={headerImage} alt="" className="w-12 h-12 rounded-lg object-cover shrink-0" />
+            ) : (
+              <div className="w-12 h-12 rounded-lg bg-[#2C2C2E] shrink-0" />
+            )}
+            <div className="min-w-0">
+              {headerTitle && <p className="text-sm text-white line-clamp-2">{headerTitle}</p>}
+              {headerPrice != null && <p className="text-[13px] text-[#8E8E93] mt-0.5">{Number(headerPrice).toLocaleString("ru-RU")} ₽</p>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {current.deleted_at && (
+        <div className="mx-3 my-2 flex items-center justify-between gap-2 rounded-xl bg-[#2C2C2E] px-3 py-2 text-xs shrink-0">
+          <span className="text-[#8E8E93]">Чат в корзине</span>
+          <div className="flex items-center gap-3">
+            <button onClick={() => void restoreCurrentChat()} className="text-[#A855F7]">Вернуть</button>
+            <button onClick={() => void purgeCurrentChat()} className="text-[#FF6B5E]">Удалить навсегда</button>
+          </div>
+        </div>
+      )}
+
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 space-y-2">
         {draftCount > 0 && (
           <div className="flex items-center justify-between gap-2 px-1 pb-1 text-[11px] text-[#8E8E93]">
             <span>Черновики ИИ: {draftCount}. Покупателю не отправлены.</span>
-            <button onClick={() => setHideDrafts((value) => !value)} className="text-[#A855F7] shrink-0">
-              {hideDrafts ? "Показать" : "Скрыть"}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                onClick={() => {
+                  const draft = visibleDrafts[0];
+                  if (!draft) return;
+                  setInput(draft.text);
+                  setEditingDraftId(draft.id);
+                  inputRef.current?.focus();
+                }}
+                className="text-[#A855F7]"
+              >
+                Редактировать
+              </button>
+              <button onClick={() => setHideDrafts((value) => !value)} className="text-[#A855F7]">
+                {hideDrafts ? "Показать" : "Скрыть"}
+              </button>
+            </div>
           </div>
         )}
         {visibleMessages.map((message) => (
@@ -902,47 +1060,64 @@ function ChatView() {
         <div ref={bottomRef} />
       </div>
 
-      {templates.length > 0 && (
-        <div className="px-1 pt-2 pb-1 flex gap-2 overflow-x-auto">
-          {templates.map((template) => (
-            <button key={template.id} onClick={() => setInput(template.body)}
-              className="whitespace-nowrap text-xs px-3 py-1.5 rounded-full bg-[#2C2C2E] text-white hover:bg-[#3A3A3C]">
-              {template.title}
-            </button>
-          ))}
-        </div>
-      )}
+      {!current.deleted_at && (
+      <div className="shrink-0 px-3 pb-2">
+        {templates.length > 0 && (
+          <div className="px-1 pt-2 pb-1 flex gap-2 overflow-x-auto">
+            {templates.map((template) => (
+              <button key={template.id} onClick={() => { setInput(template.body); setEditingDraftId(null); }}
+                className="whitespace-nowrap text-xs px-3 py-1.5 rounded-full bg-[#2C2C2E] text-white hover:bg-[#3A3A3C]">
+                {template.title}
+              </button>
+            ))}
+          </div>
+        )}
 
-      {/* Режим ввода: ручной ответ продавца или тестовое сообщение покупателя.
-          Справа — тумблер автопилота (пункт 6.3): «выкл» = ответы ИИ остаются
-          черновиками и не уходят покупателям в Авито. */}
-      <div className="flex items-center gap-2 pt-2">
-        <button type="button" onClick={() => setMode("seller")}
-          className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "seller" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
-          Я отвечаю
-        </button>
-        <button type="button" onClick={() => setMode("buyer")}
-          className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "buyer" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
-          Покупатель (тест)
-        </button>
-        <button type="button" onClick={() => void toggleAutopilot()}
-          title="Автопилот: ответы ИИ уходят покупателям в Авито автоматически. Выключите — ответы будут сохраняться черновиками для вашей проверки. Хранится в настройках, действует для всех чатов."
-          aria-label="Остановить/включить автопилот ИИ"
-          className={`ml-auto px-3.5 py-1.5 rounded-full text-xs transition-colors flex items-center gap-1.5 ${autopilot === true ? "bg-[#0F2B1D] text-[#00D26A] border border-[#1E4D35]" : autopilot === false ? "bg-[#3A1C1C] text-[#FF6B5E] border border-[#5A2E2E]" : "bg-[#2C2C2E] text-[#8E8E93]"}`}>
-          <span className={`w-2 h-2 rounded-full ${autopilot === true ? "bg-[#00D26A]" : autopilot === false ? "bg-[#FF6B5E]" : "bg-[#8E8E93]"}`} />
-          Автопилот {autopilot === null ? "…" : autopilot ? "вкл" : "выкл"}
-        </button>
+        {/* Режим ввода: ручной ответ продавца или тестовое сообщение покупателя.
+            Справа — тумблер автопилота (пункт 6.3): «выкл» = ответы ИИ остаются
+            черновиками и не уходят покупателям в Авито. */}
+        <div className="flex items-center gap-2 pt-2">
+          <button type="button" onClick={() => setMode("seller")}
+            className={`px-3.5 py-1.5 rounded-full text-xs transition-colors ${mode === "seller" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
+            Я отвечаю
+          </button>
+          <button type="button" onClick={() => setMode("buyer")} disabled={!!current?.avito_chat_id}
+            title={current?.avito_chat_id ? "Тест недоступен для чата Авито. Создайте локальный чат без привязки." : "Тестовое сообщение от покупателя"}
+            className={`px-3.5 py-1.5 rounded-full text-xs transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${mode === "buyer" ? "bg-[#A855F7] text-white font-medium" : "bg-[#2C2C2E] text-[#8E8E93] hover:text-white"}`}>
+            Покупатель (тест)
+          </button>
+          <button type="button" onClick={() => void toggleAutopilot()}
+            title="Автопилот: ответы ИИ уходят покупателям в Авито автоматически. Выключите — ответы будут сохраняться черновиками для вашей проверки. Хранится в настройках, действует для всех чатов."
+            aria-label="Остановить/включить автопилот ИИ"
+            className={`ml-auto px-3.5 py-1.5 rounded-full text-xs transition-colors flex items-center gap-1.5 ${autopilot === true ? "bg-[#0F2B1D] text-[#00D26A] border border-[#1E4D35]" : autopilot === false ? "bg-[#3A1C1C] text-[#FF6B5E] border border-[#5A2E2E]" : "bg-[#2C2C2E] text-[#8E8E93]"}`}>
+            <span className={`w-2 h-2 rounded-full ${autopilot === true ? "bg-[#00D26A]" : autopilot === false ? "bg-[#FF6B5E]" : "bg-[#8E8E93]"}`} />
+            Автопилот {autopilot === null ? "…" : autopilot ? "вкл" : "выкл"}
+          </button>
+        </div>
+        <div className="pt-2 flex items-end gap-2">
+          <textarea ref={inputRef} value={input} rows={1}
+            onChange={(e) => setInput(e.target.value)}
+            onFocus={() => setInputFocused(true)}
+            onBlur={() => setInputFocused(false)}
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void send(); } }}
+            placeholder={mode === "seller" ? "Ваш ответ покупателю…" : "Сообщение от покупателя (тест)…"}
+            className="field flex-1 rounded-2xl bg-[#242426] border-none resize-none max-h-32 min-h-[44px] leading-5" />
+          <button onClick={() => void send()} disabled={sending || !input.trim()} title="Отправить" aria-label="Отправить"
+            className="w-11 h-11 shrink-0 rounded-full bg-[#A855F7] text-white flex items-center justify-center disabled:opacity-40">
+            {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+          </button>
+        </div>
       </div>
-      <div className="pt-2 flex items-center gap-2">
-        <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void send(); }}
-          placeholder={mode === "seller" ? "Ваш ответ покупателю…" : "Сообщение от покупателя (тест)…"} className="field rounded-full bg-[#242426] border-none" />
-        <button onClick={() => void send()} disabled={sending || !input.trim()} title="Отправить" aria-label="Отправить"
-          className="w-11 h-11 shrink-0 rounded-full bg-[#A855F7] text-white flex items-center justify-center disabled:opacity-40">
-          {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-        </button>
-      </div>
-      {error && <p className="text-xs text-[#FF6B5E] pt-1.5">{error}</p>}
+      )}
+      {error && <p className="px-3 pb-2 text-xs text-[#FF6B5E]">{error}</p>}
     </div>
+  );
+
+  return (
+    <>
+      {listView}
+      {detailView}
+    </>
   );
 }
 export default ChatView;

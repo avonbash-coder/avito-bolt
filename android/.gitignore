@@ -1,6 +1,5 @@
-# Бинарник Gradle wrapper не хранится в git — CI скачивает его
-# для версии из gradle-wrapper.properties (см. .github/workflows/android-debug.yml)
-gradle/wrapper/gradle-wrapper.jar
+# Gradle wrapper jar хранится в git, иначе локальный ./gradlew не запускается
+# без установленного Gradle. Версия совпадает с gradle-wrapper.properties.
 
 # Ключи подписи в репозиторий не попадают
 *.jks

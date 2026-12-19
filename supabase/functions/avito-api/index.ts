@@ -31,7 +31,7 @@ import { prepareMessageText } from "../_shared/message-text.ts";
  *     origins → HTTP 403 без CORS-заголовков;
  *   - sendMessage — реальная отправка сообщения продавца в Авито
  *     (метод /messenger/v1) + запись в messages (role 'seller',
- *     avito_message_id, status 'sent', дедупликация по avito_message_id)
+ *     avito_message_id, status 'sent', дедупликация по (chat_id, avito_message_id))
  *     + гашение needs_attention; ручная отправка: 20 сообщений/мин,
  *     интервал 2–3 с (джиттер, короткая пауза ждётся на сервере),
  *     без тихих часов; сбои Авито 429/5xx — один автоповтор;
@@ -260,10 +260,77 @@ type SupabaseClient = any;
  *   body: { action: "sendMessage", chatId: <uuid локального чата | avito_chat_id>, text }
  * Порядок: лимит ручной отправки (20/мин, джиттер 2–3 с) → отправка в Авито
  * (с автоповтором 429/5xx) → запись в messages (role 'seller',
- * avito_message_id, status 'sent', дедупликация по avito_message_id) →
+ * avito_message_id, status 'sent', дедупликация по (chat_id, avito_message_id)) →
  * обновление chats (updated_at, needs_attention=false).
  * Локальный чат без avito_chat_id → просто запись в messages (status 'sent').
  * Ошибки лимитов — HTTP 429 с retry_after_s.
+ */
+function normalizeMessageText(value: string): string {
+  return value.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+type SendTarget = { id: string; status: string; created_at: string };
+type SendRow = SendTarget & { text?: string | null };
+
+async function findSendTarget(
+  supabase: SupabaseClient,
+  chatId: string,
+  text: string,
+  draftMessageId: string | null,
+): Promise<SendTarget | null> {
+  if (draftMessageId) {
+    const { data } = await supabase
+      .from("messages")
+      .select("id, status, created_at")
+      .eq("id", draftMessageId)
+      .eq("chat_id", chatId)
+      .in("role", ["assistant", "seller"])
+      .eq("is_test", false)
+      .maybeSingle();
+    return data ?? null;
+  }
+
+  const normalized = normalizeMessageText(text);
+  if (!normalized) return null;
+  const { data } = await supabase
+    .from("messages")
+    .select("id, status, created_at, text")
+    .eq("chat_id", chatId)
+    .in("role", ["assistant", "seller"])
+    .in("status", ["draft", "pending", "failed"])
+    .eq("is_test", false)
+    .order("created_at", { ascending: false })
+    .limit(10);
+  const matches = ((data ?? []) as SendRow[]).filter((row) => normalizeMessageText(String(row.text ?? "")) === normalized);
+  if (!matches.length) return null;
+  return matches.find((row) => row.status === "pending") ?? matches[0];
+}
+
+async function findMessageByAvitoId(
+  supabase: SupabaseClient,
+  chatId: string,
+  avitoMessageId: string,
+): Promise<{ id: string } | null> {
+  const { data } = await supabase
+    .from("messages")
+    .select("id")
+    .eq("chat_id", chatId)
+    .eq("avito_message_id", avitoMessageId)
+    .limit(1)
+    .maybeSingle();
+  return data ?? null;
+}
+
+/**
+ * sendMessage (пункт 6.1): реальная отправка сообщения продавца в Авито.
+ *   body: { action: "sendMessage", chatId, text, draftMessageId? }
+ *
+ * Идемпотентность:
+ * - перед отправкой строка переводится в pending (draft/failed можно claim-ить);
+ * - свежий pending означает «уже отправляется» и Авито повторно не вызывается;
+ * - после успеха строка получает seller/sent + avito_message_id;
+ * - при ошибке явный 4xx → failed, сеть/5xx → pending для сверки синком.
+ * Локальный чат без avito_chat_id остаётся обычной записью в базу.
  */
 async function dispatchSendMessage(
   ctx: { token: string; key: string },
@@ -279,11 +346,13 @@ async function dispatchSendMessage(
     return jsonResponse({ error: e instanceof Error ? e.message : "Некорректный текст сообщения.", httpStatus: 400 }, 400, cors);
   }
 
-  // chatId может быть uuid локального чата или avito_chat_id (старый вызов).
   const chatIdInput = String(body.chatId ?? "");
   if (!chatIdInput) {
     return jsonResponse({ error: "Не указан идентификатор чата (chatId).", httpStatus: 400 }, 400, cors);
   }
+  const draftMessageId = typeof body.draftMessageId === "string" && body.draftMessageId.trim()
+    ? body.draftMessageId.trim()
+    : null;
   const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const isUuid = uuidRe.test(chatIdInput);
 
@@ -293,15 +362,17 @@ async function dispatchSendMessage(
     const { data: chat, error: chatErr } = await supabase
       .from("chats").select("id, avito_chat_id").eq("id", chatIdInput).maybeSingle();
     if (chatErr) throw new Error(chatErr.message);
-    if (chat) {
-      localChatId = chat.id;
-      avitoChatId = chat.avito_chat_id ?? null;
-    } else {
-      return jsonResponse({ error: "Локальный чат не найден.", httpStatus: 404 }, 404, cors);
-    }
+    if (!chat) return jsonResponse({ error: "Локальный чат не найден.", httpStatus: 404 }, 404, cors);
+    localChatId = chat.id;
+    avitoChatId = chat.avito_chat_id ?? null;
   } else {
-    // Совместимость со старым контрактом: передан avito_chat_id напрямую.
     avitoChatId = chatIdInput;
+  }
+
+  if (avitoChatId && !localChatId) {
+    const { data: chat } = await supabase
+      .from("chats").select("id").eq("avito_chat_id", avitoChatId).maybeSingle();
+    localChatId = chat?.id ?? null;
   }
 
   // Локальный диалог без привязки к Авито — просто пишем сообщение в базу.
@@ -309,16 +380,38 @@ async function dispatchSendMessage(
     if (!localChatId) {
       return jsonResponse({ error: "Для записи сообщения в базу нужен chatId локального чата.", httpStatus: 400 }, 400, cors);
     }
-    const { data: saved, error: insErr } = await supabase
-      .from("messages").insert({ chat_id: localChatId, role: "seller", text, status: "sent" })
-      .select("id").maybeSingle();
-    if (insErr) throw new Error(insErr.message);
+    const target = await findSendTarget(supabase, localChatId, text, draftMessageId);
+    let messageId: string | null = null;
+    if (target) {
+      const { data: updated, error: updateErr } = await supabase
+        .from("messages")
+        .update({ role: "seller", text, status: "sent", send_error: null })
+        .eq("id", target.id)
+        .eq("chat_id", localChatId)
+        .select("id")
+        .maybeSingle();
+      if (updateErr) throw new Error(updateErr.message);
+      messageId = updated?.id ?? null;
+    }
+    if (!messageId) {
+      const { data: saved, error: insErr } = await supabase
+        .from("messages").insert({
+          chat_id: localChatId,
+          role: "seller",
+          text,
+          status: "sent",
+          is_test: false,
+        })
+        .select("id").maybeSingle();
+      if (insErr) throw new Error(insErr.message);
+      messageId = saved?.id ?? null;
+    }
     await supabase.from("chats").update({ needs_attention: false, updated_at: new Date().toISOString() }).eq("id", localChatId);
-    return jsonResponse({ data: { sent: false, local: true, messageId: saved?.id ?? null } }, 200, cors);
+    await supabase.from("messages").delete().eq("chat_id", localChatId).eq("status", "draft");
+    return jsonResponse({ data: { sent: false, local: true, messageId } }, 200, cors);
   }
 
-  // Ручная отправка работает всегда, включая ночь. Лимит: 20 сообщений/мин,
-  // интервал 2–3 с (джиттер). Короткую паузу (до 30 с) ждём здесь.
+  // Лимит ручной отправки проверяем до claim, чтобы не оставить pending.
   const slot = await waitForMessageSlot(supabase, 30_000, "manual");
   if (!slot.ok) {
     const d = slot.decision;
@@ -333,73 +426,219 @@ async function dispatchSendMessage(
     }, 429, cors);
   }
 
-  // Отправка в Авито (кабинет выбирается флагом second, по умолчанию основной —
-  // оттуда avito-sync импортирует чаты, avito_chat_id совместим).
+  let claimedId: string | null = null;
+  let duplicate = false;
+  if (localChatId) {
+    const target = await findSendTarget(supabase, localChatId, text, draftMessageId);
+    if (target) {
+      if (target.status === "pending") {
+        const ageMs = Date.now() - (Date.parse(target.created_at) || 0);
+        if (ageMs < 60_000) {
+          return jsonResponse({ data: { sent: false, pending: true, duplicate: true, messageId: target.id } }, 200, cors);
+        }
+      }
+      if (target.status === "sent") {
+        await supabase.from("messages").delete().eq("chat_id", localChatId).eq("status", "draft");
+        return jsonResponse({ data: { sent: true, duplicate: true, messageId: target.id } }, 200, cors);
+      }
+      const { data: claimed } = await supabase
+        .from("messages")
+        .update({ status: "pending", send_error: null })
+        .eq("id", target.id)
+        .eq("chat_id", localChatId)
+        .in("status", ["draft", "failed", "pending"])
+        .select("id")
+        .maybeSingle();
+      claimedId = claimed?.id ?? null;
+      if (!claimedId) {
+        const again = await findSendTarget(supabase, localChatId, text, draftMessageId);
+        if (again?.status === "pending") {
+          return jsonResponse({ data: { sent: false, pending: true, duplicate: true, messageId: again.id } }, 200, cors);
+        }
+        if (again?.status === "sent") {
+          await supabase.from("messages").delete().eq("chat_id", localChatId).eq("status", "draft");
+          return jsonResponse({ data: { sent: true, duplicate: true, messageId: again.id } }, 200, cors);
+        }
+      }
+    }
+    if (!claimedId) {
+      const { data: inserted, error: claimErr } = await supabase
+        .from("messages")
+        .insert({ chat_id: localChatId, role: "seller", text, status: "pending", is_test: false })
+        .select("id")
+        .maybeSingle();
+      if (claimErr) throw new Error(claimErr.message);
+      claimedId = inserted?.id ?? null;
+    }
+  }
+
   const userId = await resolveUserId(ctx.token, ctx.key, fallbackUserId);
   let avitoMessageId: string | null = null;
   try {
     ({ avitoMessageId } = await postMessage(ctx.token, userId, avitoChatId, text));
   } catch (e) {
     const err = e as AvitoFailure;
-    if (err?.httpStatus !== 401) {
+    if (localChatId && claimedId) {
+      const status = err?.httpStatus;
+      const permanent = typeof status === "number" && status >= 400 && status < 500 && status !== 429;
       const errorText = (err?.providerBody || err?.providerMessage || (e instanceof Error ? e.message : "Ошибка отправки")).slice(0, 500);
-      if (!localChatId) {
-        const { data: chatRow } = await supabase
-          .from("chats").select("id").eq("avito_chat_id", avitoChatId).maybeSingle();
-        localChatId = chatRow?.id ?? null;
-      }
-      if (localChatId) {
-        try {
-          const { error: saveErr } = await supabase.from("messages").insert({
-            chat_id: localChatId,
-            role: "seller",
-            text,
-            status: "failed",
-            send_error: errorText,
-          });
-          if (saveErr) console.error("[avito-api] send_error save failed", { message: saveErr.message });
-          await supabase.from("chats").update({ needs_attention: true, updated_at: new Date().toISOString() }).eq("id", localChatId);
-        } catch (saveError) {
-          console.error("[avito-api] send_error save exception", { message: saveError instanceof Error ? saveError.message : String(saveError) });
-        }
-      }
+      await supabase.from("messages").update({
+        status: permanent ? "failed" : "pending",
+        send_error: errorText,
+      }).eq("id", claimedId).eq("chat_id", localChatId);
+      await supabase.from("chats").update({ needs_attention: true, updated_at: new Date().toISOString() }).eq("id", localChatId);
     }
     throw e;
   }
 
-  // Запись в messages с дедупликацией по avito_message_id (пункт 6.4).
-  let messageId: string | null = null;
-  let duplicate = false;
+  let messageId: string | null = claimedId;
   if (localChatId) {
-    const { data: saved, error: insErr } = await supabase
-      .from("messages")
-      .insert({
-        chat_id: localChatId,
-        role: "seller",
-        text,
-        status: "sent",
-        ...(avitoMessageId ? { avito_message_id: avitoMessageId } : {}),
-      })
-      .select("id").maybeSingle();
-    if (insErr) {
-      // 23505 — уникальный avito_message_id: сообщение уже записано (дубль).
-      if ((insErr as { code?: string }).code === "23505") {
-        duplicate = true;
-        const { data: existing } = await supabase
-          .from("messages").select("id").eq("avito_message_id", avitoMessageId).maybeSingle();
-        messageId = existing?.id ?? null;
-      } else {
-        throw new Error(insErr.message);
+    const normalizedId = typeof avitoMessageId === "string" ? avitoMessageId.trim() : "";
+    if (!normalizedId) {
+      if (claimedId) {
+        await supabase.from("messages").update({
+          status: "failed",
+          send_error: "Авито приняло сообщение, но не вернуло id. Синхронизация подтянет его по тексту.",
+        }).eq("id", claimedId).eq("chat_id", localChatId);
       }
-    } else {
-      messageId = saved?.id ?? null;
       await supabase.from("chats").update({ needs_attention: false, updated_at: new Date().toISOString() }).eq("id", localChatId);
+      await supabase.from("messages").delete().eq("chat_id", localChatId).eq("status", "draft");
+      return jsonResponse({ data: { sent: true, avitoMessageId: null, messageId, needsSync: true } }, 200, cors);
     }
+
+    if (claimedId) {
+      const { data: updated, error: updateErr } = await supabase
+        .from("messages")
+        .update({
+          role: "seller",
+          status: "sent",
+          avito_message_id: normalizedId,
+          send_error: null,
+        })
+        .eq("id", claimedId)
+        .eq("chat_id", localChatId)
+        .select("id")
+        .maybeSingle();
+      if (updateErr) {
+        if ((updateErr as { code?: string }).code !== "23505") throw new Error(updateErr.message);
+        const existing = await findMessageByAvitoId(supabase, localChatId, normalizedId);
+        if (existing && existing.id !== claimedId) {
+          await supabase.from("messages").delete().eq("id", claimedId).eq("chat_id", localChatId);
+          messageId = existing.id;
+          duplicate = true;
+        }
+      } else {
+        messageId = updated?.id ?? null;
+      }
+    }
+
+    if (!messageId) {
+      const existing = await findMessageByAvitoId(supabase, localChatId, normalizedId);
+      if (existing) {
+        messageId = existing.id;
+        duplicate = true;
+      } else {
+        const { data: saved, error: insErr } = await supabase
+          .from("messages")
+          .insert({
+            chat_id: localChatId,
+            role: "seller",
+            text,
+            status: "sent",
+            avito_message_id: normalizedId,
+            is_test: false,
+          })
+          .select("id")
+          .maybeSingle();
+        if (insErr) {
+          if ((insErr as { code?: string }).code === "23505") {
+            const again = await findMessageByAvitoId(supabase, localChatId, normalizedId);
+            messageId = again?.id ?? null;
+            duplicate = true;
+          } else {
+            throw new Error(insErr.message);
+          }
+        } else {
+          messageId = saved?.id ?? null;
+        }
+      }
+    }
+
+    await supabase.from("chats").update({ needs_attention: false, updated_at: new Date().toISOString() }).eq("id", localChatId);
+    await supabase.from("messages").delete().eq("chat_id", localChatId).eq("status", "draft");
   }
 
-  return jsonResponse({
-    data: { sent: true, avitoMessageId, messageId, duplicate },
-  }, 200, cors);
+  return jsonResponse({ data: { sent: true, avitoMessageId, messageId, duplicate } }, 200, cors);
+}
+
+/** Локальные действия с чатами: не требуют токена Авито. */
+async function dispatchChatAdmin(
+  supabase: SupabaseClient,
+  body: Body,
+  cors: Headers,
+): Promise<Response> {
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  if (body.action === "deleteChat") {
+    const input = String(body.chatId ?? "").trim();
+    if (!input) return jsonResponse({ error: "Не указан идентификатор чата (chatId)." }, 400, cors);
+
+    let localId = uuidRe.test(input) ? input : null;
+    if (!localId) {
+      const { data: found } = await supabase
+        .from("chats").select("id").eq("avito_chat_id", input).maybeSingle();
+      localId = found?.id ?? null;
+    }
+    if (!localId) return jsonResponse({ error: "Чат не найден." }, 404, cors);
+
+    const { data, error } = await supabase.rpc("rpc_trash_chat", { p_chat_id: localId, p_reason: "manual" });
+    if (error) throw new Error(error.message);
+    return jsonResponse({ data: { ...(data ?? {}), deleted: true, ignored: false } }, 200, cors);
+  }
+
+  if (body.action === "purgeChat") {
+    const chatId = String(body.chatId ?? "").trim();
+    if (!uuidRe.test(chatId)) return jsonResponse({ error: "Не указан идентификатор чата (chatId)." }, 400, cors);
+    const { data, error } = await supabase.rpc("rpc_purge_chat", { p_chat_id: chatId });
+    if (error) throw new Error(error.message);
+    return jsonResponse({ data }, 200, cors);
+  }
+
+  if (body.action === "cleanupChats") {
+    const raw = Number(body.days ?? 90);
+    const days = Number.isFinite(raw) ? Math.min(3650, Math.max(1, Math.round(raw))) : 90;
+    const { data, error } = await supabase.rpc("rpc_cleanup_old_chats", { p_days: days });
+    if (error) throw new Error(error.message);
+    const trashed = Number(data) || 0;
+    return jsonResponse({ data: { deleted: trashed, trashed, days } }, 200, cors);
+  }
+
+  if (body.action === "ignoredChats") {
+    const { data, error } = await supabase
+      .from("ignored_chats")
+      .select("avito_chat_id, ignored_at")
+      .order("ignored_at", { ascending: false })
+      .limit(500);
+    if (error) throw new Error(error.message);
+    return jsonResponse({ data: { items: data ?? [] } }, 200, cors);
+  }
+
+  if (body.action === "restoreChat") {
+    const chatId = String(body.chatId ?? "").trim();
+    if (chatId) {
+      if (!uuidRe.test(chatId)) return jsonResponse({ error: "Некорректный chatId." }, 400, cors);
+      const { data, error } = await supabase.rpc("rpc_restore_chat", { p_chat_id: chatId });
+      if (error) throw new Error(error.message);
+      return jsonResponse({ data: { restored: data === true } }, 200, cors);
+    }
+    const avitoChatId = String(body.avitoChatId ?? "").trim();
+    if (!avitoChatId) return jsonResponse({ error: "Не указан chatId или avitoChatId." }, 400, cors);
+    const { data, error } = await supabase.rpc("rpc_restore_ignored_chat", { p_avito_chat_id: avitoChatId });
+    if (error) throw new Error(error.message);
+    return jsonResponse({ data: { restored: data === true } }, 200, cors);
+  }
+
+  return jsonResponse({ error: "Неизвестное действие с чатами." }, 400, cors);
 }
 
 async function dispatch(ctx: { token: string; key: string }, body: Body, fallbackUserId: string, supabase: SupabaseClient): Promise<unknown> {
@@ -532,6 +771,16 @@ Deno.serve(async (req: Request) => {
 
   try {
     const body: Body = await req.json().catch(() => ({}));
+
+    // Удаление/очистка чатов работают только с базой и не требуют ключей Авито.
+    const chatAdminActions = new Set(["deleteChat", "purgeChat", "cleanupChats", "ignoredChats", "restoreChat"]);
+    if (chatAdminActions.has(String(body.action ?? ""))) {
+      const admin = createClient(
+        Deno.env.get("SUPABASE_URL")!,
+        Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+      );
+      return await dispatchChatAdmin(admin, body, corsHeaders);
+    }
 
     const second = body.second === true;
     const key = second ? "cabinet2" : "cabinet1";

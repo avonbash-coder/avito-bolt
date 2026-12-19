@@ -44,6 +44,11 @@ export function playNotificationSound() {
   try { beep(context, 880, 0, 0.5); } catch { /* звук не критичен */ }
 }
 
+/** Короткая вибрация для уведомления (без повтора). */
+export function vibrateNotification() {
+  if (typeof navigator !== "undefined" && navigator.vibrate) navigator.vibrate(200);
+}
+
 /** Двойной сигнал: ИИ не уверен в ответе, требуется участие продавца. */
 export function playEscalationSound() {
   const context = getContext();

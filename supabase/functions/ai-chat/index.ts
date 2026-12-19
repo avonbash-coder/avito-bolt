@@ -27,20 +27,15 @@ import { getAvitoToken, getAvitoUserId, sendAvitoMessage } from "../_shared/avit
  *   - Квота токенов ИИ в день (rpc_ai_token_quota, оценка: символы/4),
  *     исчерпана → HTTP 429 (6.3).
  *   - Пост-валидация ответа ИИ (6.2):
- *       • стоп-слова (скидка/гарантия/возврат/обмен/купон…) — ответ НЕ
- *         отправляется, сохраняется черновиком, needs_attention = true;
- *       • контакты/ссылки (телефон, email, URL, WhatsApp/Telegram/Viber/Skype,
- *         «позвоните/напишите в/перейдём в») — ответ НЕ отправляется,
- *         сохраняется черновиком, needs_attention = true, confidence = 0.4,
- *         причина пишется в send_error;
- *       • числа/цены/сроки, которых нет в данных (товар, варианты, база
- *         знаний, переписка) — ответ заменяется безопасным «ответим позже»,
- *         покупателю уходит только безопасный текст;
- *       • метка уверенности: 0.4 — требуется правка продавца, 0.9 —
+ *       • стоп-слова, контакты/ссылки, неподтверждённые цифры — ответ
+ *         НЕ отправляется и НЕ сохраняется; needs_attention = true,
+ *         confidence = 0.4, отвечает продавец;
+ *       • метка уверенности: 0.4/0.5 — требуется ответ продавца, 0.9 —
  *         проверено, можно отправлять.
  *   - Реальная отправка в Авито (/messenger/v1) с записью avito_message_id,
  *     status='sent', дедупликацией, лимитами 5/мин + джиттер 8–25 с и
- *     тихими часами 23:00–08:00 (6.1/6.3).
+ *     тихими часами 01:00–08:00 (6.1/6.3). В тихие часы ИИ не генерирует
+ *     и не сохраняет ответ; утром синхронизация попробует снова.
  *
  * Ошибки провайдера возвращаются структурированно:
  *   { error, httpStatus, providerCode, providerMessage, model, endpoint, hint, retried }
@@ -76,11 +71,10 @@ type Msg = { role: "system" | "user" | "assistant"; content: string };
 type SendStatus =
   | "sent"          // ушло покупателю в Авито (avito_message_id записан)
   | "local"         // тестовый чат без привязки к Авито — только в базу
-  | "draft"         // автопилот выключен: черновик ждёт продавца
-  | "blocked"       // стоп-слово в ответе — отправка остановлена (6.2)
-  | "quiet_hours"   // тихие часы 23:00–08:00 (6.3)
-  | "rate_limited"  // лимит 5/мин или интервал 8–25 с — черновик сохранён (6.3)
-  | "failed"        // Авито не приняло сообщение — черновик помечен ошибкой
+  | "blocked"       // ИИ не уверен или автопилот выключен — ответьте вручную
+  | "quiet_hours"   // тихие часы 01:00–08:00 — утром синхронизация попробует снова
+  | "rate_limited"  // лимит 5/мин или интервал 8–25 с — ответьте вручную
+  | "failed"        // Авито не приняло сообщение — ответьте вручную
   | "skipped";      // режим hub (чат продавца с Z.ai)
 
 /* ============ Пост-валидация ответа ИИ (пункт 6.2) ============ */
@@ -166,16 +160,25 @@ Deno.serve(async (req: Request) => {
     const message = body?.message;
     // hub: true — вопрос продавца во вкладке «ИИ», а не сообщение покупателя
     const hub = body?.hub === true;
+    const test = body?.test === true;
     // avito-sync уже импортировал входящее — не вставляем его повторно.
     const skipBuyerInsert = body?.skipBuyerInsert === true;
     if (!chatId || typeof message !== "string" || !message.trim()) {
       return jsonResponse({ error: "Нужны chatId и message" }, 400, corsHeaders);
     }
 
+    const { data: testChat } = await supabase
+      .from("chats").select("avito_chat_id").eq("id", chatId).maybeSingle();
+    if (test && testChat?.avito_chat_id) {
+      return jsonResponse({
+        error: "Тестовый режим недоступен для чата, привязанного к Авито. Создайте локальный чат без avito_chat_id.",
+      }, 409, corsHeaders);
+    }
+
     // Save buyer message
     if (!skipBuyerInsert) {
       const { error: msgErr } = await supabase.from("messages").insert({
-        chat_id: chatId, role: "buyer", text: message.trim(),
+        chat_id: chatId, role: "buyer", text: message.trim(), is_test: test,
       });
       if (msgErr) throw new Error(msgErr.message);
     }
@@ -185,6 +188,23 @@ Deno.serve(async (req: Request) => {
       .from("chats").select("id, product_id, buyer_name, status, avito_chat_id").eq("id", chatId).maybeSingle();
     if (chatErr) throw new Error(chatErr.message);
     if (!chat) return jsonResponse({ error: "Чат не найден" }, 404, corsHeaders);
+
+    // Тихие часы: не генерируем и не сохраняем черновик. Утром синхронизация
+    // повторит попытку, если покупатель всё ещё без ответа.
+    if (!hub && chat.avito_chat_id && inQuietHours()) {
+      await supabase.from("chats").update({ needs_attention: true, updated_at: new Date().toISOString() }).eq("id", chatId);
+      return jsonResponse({
+        reply: "",
+        messageId: null,
+        leadCreated: false,
+        confidence: null,
+        escalated: false,
+        sent: false,
+        sendStatus: "quiet_hours",
+        needsAttention: true,
+        sendError: "Тихие часы (01:00–08:00): ИИ не отвечает. Ответьте утром.",
+      }, 200, corsHeaders);
+    }
 
     // Несекретные настройки ИИ из таблицы settings (резерв для варианта из Secrets)
     const { data: settings } = await supabase
@@ -326,13 +346,14 @@ Deno.serve(async (req: Request) => {
           status: fields.status,
           confidence: fields.confidence,
           send_error: fields.sendError ? fields.sendError.slice(0, 500) : null,
+          is_test: test,
           ...(fields.avitoMessageId ? { avito_message_id: fields.avitoMessageId } : {}),
         }).select("id").maybeSingle();
       if (saveErr) {
         // 23505 — дедупликация по avito_message_id: сообщение уже записано.
         if ((saveErr as { code?: string }).code === "23505" && fields.avitoMessageId) {
           const { data: existing } = await supabase
-            .from("messages").select("id").eq("avito_message_id", fields.avitoMessageId).maybeSingle();
+            .from("messages").select("id").eq("chat_id", chatId).eq("avito_message_id", fields.avitoMessageId).maybeSingle();
           return existing?.id ?? null;
         }
         throw new Error(saveErr.message);
@@ -367,6 +388,7 @@ Deno.serve(async (req: Request) => {
       needsAttention = escalated;
 
       let messageId: string | null = null;
+      let aiHandled = false;
 
       if (!chat.avito_chat_id) {
         // Локальный тестовый чат: ответ только в базу, в Авито не идёт.
@@ -374,52 +396,57 @@ Deno.serve(async (req: Request) => {
         const localError = verdict === "contact"
           ? contactReason
           : verdict === "stopword"
-            ? "Ответ ИИ содержал обещание (скидка/гарантия/возврат…), которое вы не разрешали. Отправка остановлена: проверьте черновик и ответьте вручную."
+            ? "Ответ ИИ содержал обещание (скидка/гарантия/возврат…), которое вы не разрешали. Отправка остановлена: ответьте вручную."
             : null;
-        messageId = await insertAssistantRow({ status: "draft", confidence, sendError: localError });
+        messageId = await insertAssistantRow({ status: "sent", confidence, sendError: localError });
         needsAttention = escalated; // как раньше: бейдж только при эскалации
-      } else if (verdict === "contact") {
-        // Контакты/ссылки: отправка остановлена, черновик ждёт продавца.
+      } else if (escalated) {
+        // ИИ не уверен: один черновик для продавца, без отправки.
         sendStatus = "blocked";
-        sendError = contactReason ?? "Ответ ИИ содержал контактные данные или ссылку. Отправка остановлена: проверьте черновик и ответьте вручную.";
-        messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
-      } else if (verdict === "stopword") {
-        // Стоп-слово: отправка остановлена, черновик ждёт продавца (6.2).
-        sendStatus = "blocked";
-        sendError = "Ответ ИИ содержал обещание (скидка/гарантия/возврат…), которое вы не разрешали. Отправка остановлена: проверьте черновик и ответьте вручную.";
+        sendError = verdict === "contact"
+          ? (contactReason ?? "ИИ предложил контакт или ссылку. Ответьте вручную.")
+          : verdict === "stopword"
+            ? "ИИ предложил обещание (скидка/гарантия/возврат). Ответьте вручную."
+            : verdict === "numbers"
+              ? "ИИ использовал неподтверждённые цифры. Ответьте вручную."
+              : "ИИ не уверен в ответе. Ответьте вручную.";
+        needsAttention = true;
+        aiHandled = true;
+        await supabase.from("messages").delete().eq("chat_id", chatId).eq("status", "draft");
         messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
       } else {
-        // Автопилот: выключен → черновик; тихие часы → черновик до утра.
+        // Автопилот: выключен → черновик; тихие часы → не отправляем.
         const { data: autopilotRow } = await supabase
           .from("settings").select("autopilot_enabled").eq("id", 1).maybeSingle();
         const autopilot = autopilotRow?.autopilot_enabled ?? true;
 
         if (!autopilot) {
-          sendStatus = "draft";
-          sendError = "Автопилот выключен: ответ ИИ сохранён черновиком и не ушёл покупателю. Перечитайте и отправьте вручную.";
-          messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
+          sendStatus = "blocked";
+          sendError = "Автопилот выключен: ответ не отправлен. Ответьте вручную.";
           needsAttention = true;
-          escalated = true;
+          aiHandled = true;
+          await supabase.from("messages").delete().eq("chat_id", chatId).eq("status", "draft");
+          messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
         } else if (inQuietHours()) {
           sendStatus = "quiet_hours";
-          sendError = "Тихие часы (23:00–08:00): ответ ИИ сохранён черновиком и уйдёт после вашего взгляда утром.";
-          messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
+          sendError = "Тихие часы (01:00–08:00): ответ не отправлен. Ответьте утром.";
           needsAttention = true;
-          escalated = true;
+          // aiHandled остаётся false: утром синхронизация попробует снова.
         } else {
           // Лимит ИИ: 5/мин + интервал 8–25 с (джиттер). Ждём до 15 с
-          // (вместе с генерацией ответа экономим лимит времени функции), иначе черновик.
+          // (вместе с генерацией ответа экономим лимит времени функции), иначе не отправляем.
           const slot = await waitForMessageSlot(supabase, 15_000, "ai");
           if (!slot.ok) {
             sendStatus = "rate_limited";
             rateRetryAfterSec = slot.decision.retryAfterSec ?? Math.ceil((slot.decision.waitMs ?? 60_000) / 1000);
             sendError = slot.decision.reason === "rate_limit"
-              ? "Лимит ответов ИИ (5 в минуту) исчерпан: ответ сохранён черновиком — отправьте его вручную через минуту."
-              : "Пауза между ответами ИИ (8–25 с) ещё не прошла: ответ сохранён черновиком — отправьте его вручную.";
-            messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
+              ? "Лимит ответов ИИ (5 в минуту) исчерпан: ответ не отправлен. Ответьте вручную."
+              : "Пауза между ответами ИИ (8–25 с) ещё не прошла: ответ не отправлен. Ответьте вручную.";
             responseStatus = 429;
             needsAttention = true;
-            escalated = true;
+            aiHandled = true;
+            await supabase.from("messages").delete().eq("chat_id", chatId).eq("status", "draft");
+            messageId = await insertAssistantRow({ status: "draft", confidence, sendError });
           } else {
             try {
               const avitoToken = await getAvitoToken();
@@ -433,33 +460,33 @@ Deno.serve(async (req: Request) => {
                 confidence,
                 avitoMessageId: avitoMessageId ?? null,
               });
-              // Ответ ушёл покупателю: если цифры были необоснованными —
-              // покупатель получил безопасный текст, продавец должен
-              // ответить по существу сам (verdict='numbers').
-              if (verdict === "numbers") needsAttention = true;
-              else needsAttention = triggerEsc ? true : false;
+              await supabase.from("messages").delete().eq("chat_id", chatId).eq("status", "draft");
+              aiHandled = true;
+              needsAttention = false;
             } catch (e) {
               const err = e as { httpStatus?: number; providerBody?: string; providerMessage?: string };
               const avitoStatus = err?.httpStatus;
               const errorText = (err?.providerBody || err?.providerMessage || (e instanceof Error ? e.message : "ошибка отправки")).slice(0, 500);
               const isBadRequest = avitoStatus === 400;
-              sendStatus = isBadRequest ? "draft" : "failed";
+              sendStatus = "failed";
               sendError = isBadRequest
-                ? `Авито вернуло 400: ${errorText}. Ответ сохранён черновиком — проверьте текст и отправьте вручную.`
-                : `Ответ ИИ не ушёл в Авито: ${e instanceof Error ? e.message : "ошибка отправки"}. Сохранён черновиком — отправьте вручную.`;
-              try {
-                messageId = await insertAssistantRow({ status: sendStatus, confidence, sendError: errorText });
-              } catch (saveError) {
-                console.error("[ai-chat] failed to save send_error", {
-                  message: saveError instanceof Error ? saveError.message : String(saveError),
-                });
-              }
+                ? `Авито вернуло 400: ${errorText}. Ответ не отправлен. Ответьте вручную.`
+                : `Ответ ИИ не ушёл в Авито: ${e instanceof Error ? e.message : "ошибка отправки"}. Ответ не отправлен. Ответьте вручную.`;
               console.error("[ai-chat] Avito send failed", {
                 httpStatus: avitoStatus ?? null,
                 error: errorText,
               });
               needsAttention = true;
               escalated = true;
+              aiHandled = true;
+              await supabase.from("messages").delete().eq("chat_id", chatId).eq("status", "draft");
+              try {
+                messageId = await insertAssistantRow({ status: "draft", confidence, sendError: errorText });
+              } catch (saveError) {
+                console.error("[ai-chat] failed to save draft", {
+                  message: saveError instanceof Error ? saveError.message : String(saveError),
+                });
+              }
             }
           }
         }
@@ -488,6 +515,7 @@ Deno.serve(async (req: Request) => {
       // Итоговое состояние чата: бейдж «требует ответа» честный, время обновляется.
       await supabase.from("chats").update({
         ...(needsAttention !== null ? { needs_attention: needsAttention } : {}),
+        ...(aiHandled ? { ai_handled_at: new Date().toISOString() } : {}),
         updated_at: new Date().toISOString(),
       }).eq("id", chatId);
       return jsonResponse({

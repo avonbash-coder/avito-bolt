@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { Activity, Bot, CheckCircle2, KeyRound, Loader2, Pencil, Plus, Save, ShieldCheck, Star, Store, Trash2 } from "lucide-react";
-import { aiKeysActivate, aiKeysCheck, aiKeysCreate, aiKeysDelete, aiKeysList, aiKeysUpdate, getSettings, saveSettings, avitoApi, runAiTool, ApiError } from "@/lib/api";
-import type { AiKeyRecord, AiKeyStatus, Settings } from "@/lib/db";
+import { aiKeysActivate, aiKeysCheck, aiKeysCreate, aiKeysDelete, aiKeysList, aiKeysUpdate, getSettings, saveSettings, avitoApi, runAiTool, cleanupChats, loadTrash, purgeChat, restoreTrashedChat as restoreTrashedChatRequest, ApiError } from "@/lib/api";
+import type { AiKeyRecord, AiKeyStatus, Chat, Settings } from "@/lib/db";
 import { Button } from "@/components/ui";
+import { requestOpenChat } from "@/lib/nav";
 
 // Модель хранится в базе ЧИСТЫМ кодом (например "glm-4.5-flash") — именно его
 // отправляет бэкенд в API. Красивая подпись с припиской — только для списка.
@@ -328,6 +329,10 @@ function SettingsView() {
   const [showAiDetails, setShowAiDetails] = useState(false);
   const [avitoLog, setAvitoLog] = useState<string[]>([]);
   const [avito2Log, setAvito2Log] = useState<string[]>([]);
+  const [chatCleanupBusy, setChatCleanupBusy] = useState(false);
+  const [chatCleanupMessage, setChatCleanupMessage] = useState("");
+  const [trashChats, setTrashChats] = useState<Chat[]>([]);
+  const [trashBusy, setTrashBusy] = useState(false);
 
   useEffect(() => {
     getSettings()
@@ -441,6 +446,72 @@ function SettingsView() {
     }
   }
 
+  async function cleanupOldChats() {
+    if (!window.confirm("Переместить чаты старше 90 дней в корзину? Их можно будет вернуть или удалить навсегда.")) return;
+    setChatCleanupBusy(true);
+    setChatCleanupMessage("");
+    setError("");
+    try {
+      const result = await cleanupChats(90);
+      const count = result.data?.trashed ?? result.data?.deleted ?? 0;
+      setChatCleanupMessage(`В корзину перемещено: ${count}.`);
+      await loadTrashChats();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось очистить старые чаты");
+    } finally {
+      setChatCleanupBusy(false);
+    }
+  }
+
+  async function loadTrashChats() {
+    setTrashBusy(true);
+    setError("");
+    try {
+      setTrashChats(await loadTrash());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось загрузить корзину");
+    } finally {
+      setTrashBusy(false);
+    }
+  }
+
+  async function restoreTrashedChat(chatId: string) {
+    setTrashBusy(true);
+    setError("");
+    try {
+      const result = await restoreTrashedChatRequest(chatId);
+      if (result.data?.restored === false) {
+        setError("Чат уже вернули или он не найден.");
+        return;
+      }
+      setTrashChats((prev) => prev.filter((item) => item.id !== chatId));
+      setChatCleanupMessage("Чат возвращён в «Чаты».");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось вернуть чат");
+    } finally {
+      setTrashBusy(false);
+    }
+  }
+
+  async function purgeTrashedChat(item: Chat) {
+    if (!window.confirm(`Удалить чат с «${item.buyer_name}» навсегда? Сообщения и связанные лиды удалятся из базы. Если покупатель напишет снова, чат появится заново с новым сообщением.`)) return;
+    setTrashBusy(true);
+    setError("");
+    try {
+      const result = await purgeChat(item.id);
+      if (result.data?.purged === false) {
+        setError("Чат не найден.");
+        return;
+      }
+      setTrashChats((prev) => prev.filter((row) => row.id !== item.id));
+      setChatCleanupMessage("Чат удалён из базы навсегда.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Не удалось удалить чат навсегда");
+    } finally {
+      setTrashBusy(false);
+    }
+  }
+
   return (
     <div className="max-w-2xl mx-auto space-y-6">
       <div>
@@ -544,6 +615,63 @@ function SettingsView() {
         <p className="text-xs text-[#8E8E93]">Ключи второго кабинета лежат в секретах AVITO2_CLIENT_ID, AVITO2_CLIENT_SECRET, AVITO2_USER_ID. Используются ТОЛЬКО для анализа спроса (раздел «Аналитика спроса»): объявления, чаты и заказы работают от основного кабинета.</p>
         <Button variant="primary" onClick={() => checkAvito(true)} disabled={checking === "avito2"}>{checking === "avito2" ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <KeyRound className="w-4 h-4 inline mr-2" />}{checking === "avito2" ? "Проверка…" : "Проверить кабинет аналитики"}</Button>
         {avito2Log.length > 0 && <div className="text-sm space-y-1">{avito2Log.map((line) => <p key={line} className={line.startsWith("✅") ? "text-[#00D26A]" : line.startsWith("❌") ? "text-[#FF6B5E]" : "text-[#8E8E93] text-xs"}>{line}</p>)}</div>}
+      </div>
+
+      <div className="bg-[#1C1C1E] rounded-2xl p-6 space-y-4">
+        <div className="flex items-center gap-2 text-[#A855F7]">
+          <Trash2 className="w-5 h-5" />
+          <h3 className="font-medium text-white">Чаты и хранение</h3>
+        </div>
+        <p className="text-xs text-[#8E8E93]">
+          Удаление чата перемещает его в корзину: объявление, переписка и лиды сохраняются.
+          Из корзины чат можно вернуть или удалить навсегда. Пока чат в корзине, он занимает место в базе.
+          Если покупатель напишет в чат из корзины, чат вернётся в «Чаты» автоматически.
+          База знаний ИИ не удаляется.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="secondary" onClick={cleanupOldChats} disabled={chatCleanupBusy}>
+            {chatCleanupBusy ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <Trash2 className="w-4 h-4 inline mr-2" />}
+            Переместить старые чаты в корзину
+          </Button>
+          <Button variant="secondary" onClick={loadTrashChats} disabled={trashBusy}>
+            {trashBusy ? <Loader2 className="w-4 h-4 inline mr-2 animate-spin" /> : <Trash2 className="w-4 h-4 inline mr-2" />}
+            Корзина{trashChats.length > 0 ? ` (${trashChats.length})` : ""}
+          </Button>
+        </div>
+        {chatCleanupMessage && <p className="text-xs text-[#00D26A]">{chatCleanupMessage}</p>}
+        {trashChats.length > 0 && (
+          <div className="space-y-2">
+            {trashChats.map((item) => (
+              <div key={item.id} className="bg-[#2C2C2E] rounded-xl p-3 space-y-2">
+                <div className="flex items-start gap-3">
+                  {item.item_image_url ? (
+                    <img src={item.item_image_url} alt="" className="w-12 h-12 rounded-lg object-cover shrink-0" />
+                  ) : (
+                    <div className="w-12 h-12 rounded-lg bg-[#3A3A3C] shrink-0" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-white truncate">{item.buyer_name}</p>
+                    <p className="text-xs text-[#C7C7CC] line-clamp-2">{item.item_title || "Без объявления"}</p>
+                    {item.price != null && <p className="text-xs text-[#8E8E93]">{Number(item.price).toLocaleString("ru-RU")} ₽</p>}
+                    <p className="text-xs text-[#8E8E93] line-clamp-2 mt-1">{item.last_message_text || "Нет сообщений"}</p>
+                    <p className="text-[10px] text-[#8E8E93] mt-1">
+                      В корзине с {item.deleted_at ? new Date(item.deleted_at).toLocaleString("ru-RU") : "—"}
+                      {item.deleted_reason === "cleanup" ? " · очистка" : " · удалён вручную"}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-3">
+                  <button onClick={() => requestOpenChat(item.id)}
+                    className="text-xs text-[#0A84FF]">Открыть</button>
+                  <button onClick={() => void restoreTrashedChat(item.id)} disabled={trashBusy}
+                    className="text-xs text-[#A855F7]">Вернуть</button>
+                  <button onClick={() => void purgeTrashedChat(item)} disabled={trashBusy}
+                    className="text-xs text-[#FF6B5E]">Удалить навсегда</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="bg-[#1C1C1E] rounded-2xl p-6 space-y-4">
